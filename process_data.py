@@ -927,8 +927,8 @@ if __name__ == "__main__":
     root.title("Mark-10 Data Processing")
     root.protocol("WM_DELETE_WINDOW", lambda: on_gui_close(root))
 
-    tensile_directory  = StringVar(value=r"G:/Shared drives/RockWell Shared/Engineering/CAD/Engineering Efforts/DLFT/DLFT Testing/Production Testing/Tensile Tests")
-    flexural_directory = StringVar(value=r"G:/Shared drives/RockWell Shared/Engineering/CAD/Engineering Efforts/DLFT/DLFT Testing/Production Testing/Flexural Tests")
+    tensile_directory  = StringVar(value=r"G:/Shared drives/RockWell Shared/Engineering/Engineering Projects/DLFT/DLFT Testing/Production Testing/Tensile Tests")
+    flexural_directory = StringVar(value=r"G:/Shared drives/RockWell Shared/Engineering/Engineering Projects/DLFT/DLFT Testing/Production Testing/Flexural Tests")
     tensile_message    = StringVar(value="")
     flexural_message   = StringVar(value="")
     error_message      = StringVar(value="")

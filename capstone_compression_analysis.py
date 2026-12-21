@@ -769,12 +769,28 @@ class App(tk.Tk):
             messagebox.showerror("Nothing to plot", "No files could be matched to RSL descriptions.")
             return
 
+        # ── Group samples by sheet prefix (e.g. W28, W29, B3) ───────────────────
+        # Each unique prefix gets its own complete set of output windows.
+        import numpy as np
+
+        prefix_map = {}   # prefix -> [item, ...]
+        unrecognised = []
+        for item in to_plot:
+            label = label_map[item["path"]]
+            parsed_name = parse_test_name(label)
+            if parsed_name is not None:
+                pfx = parsed_name["prefix"]
+            else:
+                pfx = None   # labels that don't match the naming pattern
+            prefix_map.setdefault(pfx, []).append(item)
+
+        # Items whose labels don't match the naming pattern are grouped together
+        # under a None key and plotted as a single unlabelled sheet.
+
         # ── Update status panel ───────────────────────────────────────────────
         status_lines = []
         for item in to_plot:
             label = label_map[item["path"]]
-            dt_str = item["datetime"].strftime("%b %d %Y %H:%M:%S") if item["datetime"] else "no timestamp"
-            matched = label not in item["fname"]  # crude check: label is short if matched
             tag = "✓" if (self.rsl_files and item["datetime"] and
                           not re.search(r'\d{4}-\d{2}-\d{2}', label)) else "–"
             status_lines.append(f"{tag}  {item['fname']}  →  {label}")
@@ -783,134 +799,147 @@ class App(tk.Tk):
         self.status_text.insert(tk.END, "\n".join(status_lines))
         self.status_text.configure(state=tk.DISABLED)
 
-        # ── Color palette ─────────────────────────────────────────────────────
-        labels = [label_map[item["path"]] for item in to_plot]
-        groups = group_descriptions(labels)
-        palette = make_palette(groups)
-
-        # ── Analyze each curve ────────────────────────────────────────────────
-        import numpy as np
-        results = []
+        # ── Analyze ALL curves once (shared across sheets) ────────────────────
         for item in to_plot:
-            item["analysis"] = analyze_curve(item["df"])
-            label = label_map[item["path"]]
-            results.append({
-                "Sample":                        label,
-                "Initial Stiffness (lbF/in)":    item["analysis"]["initial_stiffness"],
-                "Secondary Stiffness (lbF/in)":  item["analysis"]["secondary_stiffness"],
-                "Tertiary Stiffness (lbF/in)":   item["analysis"]["tertiary_stiffness"],
-                "Tertiary Transition (in)":       item["analysis"]["tertiary_transition_x"],
-                "Vacuum Ref Distance (in)":       item["analysis"]["vacuum_ref_distance"],
-                "Peak Load (lbF)":               item["analysis"]["peak_load"],
-            })
+            if "analysis" not in item:
+                item["analysis"] = analyze_curve(item["df"])
 
-        # ── Draw ──────────────────────────────────────────────────────────────
-        VACUUM_REF_LBF = 100.0   # fixed reference load (lbs)
+        # ── Per-prefix output ─────────────────────────────────────────────────
+        sorted_prefixes = sorted(
+            prefix_map.keys(),
+            key=lambda p: (p is None, p or "")
+        )
+        delay_ms = 0
+        for pfx in sorted_prefixes:
+            sheet_items = prefix_map[pfx]
+            dataset_prefix = pfx  # None is fine — titles handle it gracefully
 
-        fig, ax = plt.subplots(figsize=(11, 6))
-        fig.patch.set_facecolor("#f8f8f8")
-        ax.set_facecolor("#ffffff")
+            # Color palette scoped to this sheet's labels only
+            sheet_labels = [label_map[item["path"]] for item in sheet_items]
+            sheet_groups = group_descriptions(sheet_labels)
+            palette = make_palette(sheet_groups)
 
-        for item in to_plot:
-            label = label_map[item["path"]]
-            color = palette.get(label, (0.3, 0.3, 0.3))
-            ax.plot(item["df"]["Distance"], item["df"]["Load"],
-                    color=color, label=label, linewidth=1.8, alpha=0.9)
+            results = []
+            for item in sheet_items:
+                label = label_map[item["path"]]
+                results.append({
+                    "Sample":                        label,
+                    "Initial Stiffness (lbF/in)":    item["analysis"]["initial_stiffness"],
+                    "Secondary Stiffness (lbF/in)":  item["analysis"]["secondary_stiffness"],
+                    "Tertiary Stiffness (lbF/in)":   item["analysis"]["tertiary_stiffness"],
+                    "Tertiary Transition (in)":       item["analysis"]["tertiary_transition_x"],
+                    "Vacuum Ref Distance (in)":       item["analysis"]["vacuum_ref_distance"],
+                    "Peak Load (lbF)":               item["analysis"]["peak_load"],
+                })
 
-            a = item["analysis"]
+            # ── Draw Load vs Distance for this sheet ──────────────────────────
+            VACUUM_REF_LBF  = 100.0
+            PLATEN_AREA_IN2 = 15.5
 
-            # Initial stiffness regression line
-            if a["initial_stiffness"] is not None:
-                x0, x1 = a["initial_x0"], a["initial_x1"]
-                seg = item["df"][(item["df"]["Distance"] >= x0) &
-                                  (item["df"]["Distance"] <= x1)]
-                coeffs = np.polyfit(seg["Distance"], seg["Load"], 1)
-                xs = np.array([x0, x1])
-                ax.plot(xs, np.polyval(coeffs, xs),
-                        color=color, linewidth=2.5, linestyle="--", alpha=1.0)
+            fig, ax = plt.subplots(figsize=(11, 6))
+            fig.patch.set_facecolor("#f8f8f8")
+            ax.set_facecolor("#ffffff")
 
-            # Secondary stiffness regression line
-            if a["secondary_stiffness"] is not None:
-                x0, x1 = a["secondary_x0"], a["secondary_x1"]
-                seg = item["df"][(item["df"]["Distance"] >= x0) &
-                                  (item["df"]["Distance"] <= x1)]
-                coeffs = np.polyfit(seg["Distance"], seg["Load"], 1)
-                xs = np.array([x0, x1])
-                ax.plot(xs, np.polyval(coeffs, xs),
-                        color=color, linewidth=2.5, linestyle=":", alpha=1.0)
+            for item in sheet_items:
+                label = label_map[item["path"]]
+                color = palette.get(label, (0.3, 0.3, 0.3))
+                ax.plot(item["df"]["Distance"], item["df"]["Load"],
+                        color=color, label=label, linewidth=1.8, alpha=0.9)
 
-            # Tertiary stiffness regression line
-            if a["tertiary_stiffness"] is not None:
-                x0, x1 = a["tertiary_x0"], a["tertiary_x1"]
-                seg = item["df"][(item["df"]["Distance"] >= x0) &
-                                  (item["df"]["Distance"] <= x1)]
-                coeffs = np.polyfit(seg["Distance"], seg["Load"], 1)
-                xs = np.array([x0, x1])
-                ax.plot(xs, np.polyval(coeffs, xs),
-                        color=color, linewidth=2.5, linestyle=(0, (3, 1, 1, 1)), alpha=1.0)
+                a = item["analysis"]
 
-        # ── Twin y-axis: pressure (psi) ────────────────────────────────────────
-        PLATEN_AREA_IN2 = 15.5
-        ax2 = ax.twinx()
-        lbf_min, lbf_max = ax.get_ylim()
-        ax2.set_ylim(lbf_min / PLATEN_AREA_IN2, lbf_max / PLATEN_AREA_IN2)
-        ax2.set_ylabel("Pressure (psi)", fontsize=12)
+                if a["initial_stiffness"] is not None:
+                    x0, x1 = a["initial_x0"], a["initial_x1"]
+                    seg = item["df"][(item["df"]["Distance"] >= x0) &
+                                      (item["df"]["Distance"] <= x1)]
+                    coeffs = np.polyfit(seg["Distance"], seg["Load"], 1)
+                    xs = np.array([x0, x1])
+                    ax.plot(xs, np.polyval(coeffs, xs),
+                            color=color, linewidth=2.5, linestyle="--", alpha=1.0)
 
-        def _sync_pressure(event_ax):
-            y0, y1 = ax.get_ylim()
-            ax2.set_ylim(y0 / PLATEN_AREA_IN2, y1 / PLATEN_AREA_IN2)
-            fig.canvas.draw_idle()
-        ax.callbacks.connect("ylim_changed", lambda _: _sync_pressure(ax))
+                if a["secondary_stiffness"] is not None:
+                    x0, x1 = a["secondary_x0"], a["secondary_x1"]
+                    seg = item["df"][(item["df"]["Distance"] >= x0) &
+                                      (item["df"]["Distance"] <= x1)]
+                    coeffs = np.polyfit(seg["Distance"], seg["Load"], 1)
+                    xs = np.array([x0, x1])
+                    ax.plot(xs, np.polyval(coeffs, xs),
+                            color=color, linewidth=2.5, linestyle=":", alpha=1.0)
 
-        # Reference line at 100 lbF
-        ax.axhline(VACUUM_REF_LBF, color="black", linewidth=1.2, linestyle="-.",
-                   label=f"Vacuum ref (100 lbF)")
+                if a["tertiary_stiffness"] is not None:
+                    x0, x1 = a["tertiary_x0"], a["tertiary_x1"]
+                    seg = item["df"][(item["df"]["Distance"] >= x0) &
+                                      (item["df"]["Distance"] <= x1)]
+                    coeffs = np.polyfit(seg["Distance"], seg["Load"], 1)
+                    xs = np.array([x0, x1])
+                    ax.plot(xs, np.polyval(coeffs, xs),
+                            color=color, linewidth=2.5, linestyle=(0, (3, 1, 1, 1)), alpha=1.0)
 
-        # Legend for line styles
-        from matplotlib.lines import Line2D
-        style_legend = [
-            Line2D([0], [0], color="gray", linewidth=1.8, alpha=0.9,  label="Raw data"),
-            Line2D([0], [0], color="gray", linewidth=2.5, linestyle="--", label="Initial stiffness fit"),
-            Line2D([0], [0], color="gray", linewidth=2.5, linestyle=":",  label="Secondary stiffness fit"),
-            Line2D([0], [0], color="gray", linewidth=2.5, linestyle=(0, (3, 1, 1, 1)), label="Tertiary stiffness fit"),
-            Line2D([0], [0], color="black", linewidth=1.2, linestyle="-.",
-                   label="Vacuum ref (100 lbF)"),
-        ]
-        # Sample legend (exclude the reference line which goes in the style legend)
-        sample_handles, sample_labels = ax.get_legend_handles_labels()
-        # Drop the reference line entry (last item added to ax)
-        sample_handles = sample_handles[:-1]
-        sample_labels  = sample_labels[:-1]
-        first_legend = ax.legend(handles=sample_handles, labels=sample_labels,
-                                 loc="upper left", fontsize=9, framealpha=0.9,
-                                 title="Sample", title_fontsize=10)
-        ax.add_artist(first_legend)
-        ax.legend(handles=style_legend, loc="lower right", fontsize=9, framealpha=0.9)
+            ax2 = ax.twinx()
+            lbf_min, lbf_max = ax.get_ylim()
+            ax2.set_ylim(lbf_min / PLATEN_AREA_IN2, lbf_max / PLATEN_AREA_IN2)
+            ax2.set_ylabel("Pressure (psi)", fontsize=12)
 
-        ax.set_xlabel("Distance (in)", fontsize=12)
-        ax.set_ylabel("Load (lbF)", fontsize=12)
-        ax.set_title("Capstone Compression – Load vs Distance", fontsize=14, fontweight="bold")
-        ax.grid(True, linestyle="--", alpha=0.5)
-        plt.tight_layout()
-        plt.show(block=False)
-        plt.pause(0.1)
+            def _make_sync(ax_, ax2_, area):
+                def _sync(_):
+                    y0, y1 = ax_.get_ylim()
+                    ax2_.set_ylim(y0 / area, y1 / area)
+                    ax_.figure.canvas.draw_idle()
+                return _sync
+            ax.callbacks.connect("ylim_changed", _make_sync(ax, ax2, PLATEN_AREA_IN2))
 
-        # ── Schedule remaining windows via Tkinter event loop ─────────────────
-        # Using after() ensures each figure is fully rendered before the next
-        # is created, which is necessary when running inside Spyder/IPython.
-        self._show_results(results)
-        self.after(200,  lambda: self._show_heatmaps(results))
-        self.after(1800, lambda: self._show_statistics(results, group_by="col", title_suffix="Column"))
-        self.after(2000, lambda: self._show_statistics(results, group_by="row", title_suffix="Row"))
+            ax.axhline(VACUUM_REF_LBF, color="black", linewidth=1.2, linestyle="-.",
+                       label=f"Vacuum ref ({VACUUM_REF_LBF:.0f} lbF)")
 
-    def _show_heatmaps(self, results):
+            from matplotlib.lines import Line2D
+            style_legend = [
+                Line2D([0], [0], color="gray", linewidth=1.8, alpha=0.9,  label="Raw data"),
+                Line2D([0], [0], color="gray", linewidth=2.5, linestyle="--", label="Initial stiffness fit"),
+                Line2D([0], [0], color="gray", linewidth=2.5, linestyle=":",  label="Secondary stiffness fit"),
+                Line2D([0], [0], color="gray", linewidth=2.5, linestyle=(0, (3, 1, 1, 1)), label="Tertiary stiffness fit"),
+                Line2D([0], [0], color="black", linewidth=1.2, linestyle="-.",
+                       label=f"Vacuum ref ({VACUUM_REF_LBF:.0f} lbF)"),
+            ]
+            sample_handles, sample_labels_leg = ax.get_legend_handles_labels()
+            sample_handles    = sample_handles[:-1]
+            sample_labels_leg = sample_labels_leg[:-1]
+            first_legend = ax.legend(handles=sample_handles, labels=sample_labels_leg,
+                                     loc="upper left", fontsize=9, framealpha=0.9,
+                                     title="Sample", title_fontsize=10)
+            ax.add_artist(first_legend)
+            ax.legend(handles=style_legend, loc="lower right", fontsize=9, framealpha=0.9)
+
+            ax.set_xlabel("Distance (in)", fontsize=12)
+            ax.set_ylabel("Load (lbF)", fontsize=12)
+            _title_prefix = f"{dataset_prefix} – " if dataset_prefix else ""
+            ax.set_title(f"{_title_prefix}Load vs Distance", fontsize=14, fontweight="bold")
+            ax.grid(True, linestyle="--", alpha=0.5)
+            plt.tight_layout()
+            plt.show(block=False)
+            plt.pause(0.1)
+
+            # Capture loop variables for deferred callbacks
+            _r = list(results)
+            _p = dataset_prefix
+            self._show_results(_r, _p)
+            self.after(delay_ms + 200,  lambda r=_r, p=_p: self._show_heatmaps(r, p))
+            self.after(delay_ms + 1800, lambda r=_r, p=_p: self._show_statistics(r, group_by="col", title_suffix="Column", dataset_prefix=p))
+            self.after(delay_ms + 2000, lambda r=_r, p=_p: self._show_statistics(r, group_by="row", title_suffix="Row",    dataset_prefix=p))
+            delay_ms += 2200   # stagger successive sheets so windows don't all open at once
+
+    def _show_heatmaps(self, results, dataset_prefix=None, missing_color="white"):
         """
         Interpolated heat-map plots of each analysis property over real-world
         (col_coord, row_coord) grid coordinates. Each property gets its own figure.
+
+        The full expected grid (cols 1–20, rows 1–5) is always rendered.
+        Cells with no data are shown in missing_color (default: white; pass
+        "black" for a dark sentinel). A note in each title indicates this.
         """
         import numpy as np
         import pandas as pd
         from scipy.interpolate import griddata
+        import matplotlib.colors as mcolors
 
         # Build a frame with grid coords
         rows = []
@@ -932,6 +961,32 @@ class App(tk.Tk):
         # Average all replicates at the same grid position
         df = df.groupby(["col", "row", "col_coord", "row_coord"], as_index=False).mean(numeric_only=True)
 
+        # ── Build the full expected grid ──────────────────────────────────────
+        # Determine the column range actually present in results (don't assume 1-20
+        # if only a subset of columns were tested), but always cover all 5 rows.
+        present_cols = sorted(df["col"].unique())
+        all_rows     = [1, 2, 3, 4, 5]
+
+        full_grid_records = []
+        for c in present_cols:
+            for rr in all_rows:
+                full_grid_records.append({
+                    "col":       c,
+                    "row":       rr,
+                    "col_coord": c * COL_SCALE,
+                    "row_coord": rr * ROW_SCALE,
+                })
+        full_grid = pd.DataFrame(full_grid_records)
+
+        # Merge actual data onto full grid — missing positions stay NaN
+        df_full = full_grid.merge(
+            df.drop(columns=["col_coord", "row_coord"], errors="ignore"),
+            on=["col", "row"], how="left"
+        )
+        # Reattach coordinates after merge
+        df_full["col_coord"] = df_full["col"] * COL_SCALE
+        df_full["row_coord"] = df_full["row"] * ROW_SCALE
+
         params = [
             ("Initial Stiffness (lbF/in)",   "Initial Stiffness",        "lbF/in"),
             ("Secondary Stiffness (lbF/in)", "Secondary Stiffness",      "lbF/in"),
@@ -942,17 +997,23 @@ class App(tk.Tk):
         ]
 
         for data_col, title, unit in params:
-            valid = df[["col", "row", "col_coord", "row_coord", data_col]].dropna()
-            if len(valid) < 3:
+            # Separate measured vs missing rows
+            measured = df_full[["col", "row", "col_coord", "row_coord", data_col]].dropna(subset=[data_col])
+            missing  = df_full[["col", "row", "col_coord", "row_coord", data_col]][df_full[data_col].isna()]
+
+            if len(measured) < 3:
+                # Not enough data to interpolate — skip this param for this sheet
                 continue
 
-            x = valid["col_coord"].values
-            y = valid["row_coord"].values
-            vals = valid[data_col].values
+            x    = measured["col_coord"].values
+            y    = measured["row_coord"].values
+            vals = measured[data_col].values
 
-            # Build interpolation grid
-            xi = np.linspace(x.min(), x.max(), 300)
-            yi = np.linspace(y.min(), y.max(), 300)
+            # Interpolation grid spanning the full tested column range
+            all_col_coords = sorted(df_full["col_coord"].unique())
+            all_row_coords = sorted(df_full["row_coord"].unique())
+            xi = np.linspace(min(all_col_coords), max(all_col_coords), 300)
+            yi = np.linspace(min(all_row_coords), max(all_row_coords), 300)
             Xi, Yi = np.meshgrid(xi, yi)
 
             # Interpolate (cubic with linear fallback for edges)
@@ -966,36 +1027,67 @@ class App(tk.Tk):
             fig, ax = plt.subplots(figsize=(10, 7))
             fig.patch.set_facecolor("#f8f8f8")
 
+            # Draw interpolated surface
             im = ax.pcolormesh(Xi, Yi, Zi, cmap="plasma", shading="auto")
             cb = fig.colorbar(im, ax=ax)
             cb.set_label(unit, fontsize=11)
 
-            # Scatter overlay for actual averaged data points
+            # Scatter overlay for measured data points
             ax.scatter(x, y,
                        c=vals, cmap="plasma",
                        vmin=im.norm.vmin, vmax=im.norm.vmax,
                        edgecolors="white", linewidths=0.8,
                        s=80, zorder=5)
 
-            # Label each point with col.row
-            for _, row_r in valid.iterrows():
+            # Label measured points with col.row
+            for _, row_r in measured.iterrows():
                 ax.annotate(f"{int(row_r['col'])}.{int(row_r['row'])}",
                             (row_r["col_coord"], row_r["row_coord"]),
                             fontsize=7, ha="center", va="bottom",
                             color="white", fontweight="bold",
                             xytext=(0, 5), textcoords="offset points")
 
+            # ── Draw missing cells as filled rectangles ───────────────────────
+            if not missing.empty:
+                cell_w = COL_SCALE   # width of one cell in inches
+                cell_h = ROW_SCALE   # height of one cell in inches
+                for _, mrow in missing.iterrows():
+                    cx = mrow["col_coord"]
+                    cy = mrow["row_coord"]
+                    rect = plt.Rectangle(
+                        (cx - cell_w / 2, cy - cell_h / 2),
+                        cell_w, cell_h,
+                        facecolor=missing_color,
+                        edgecolor="#888888",
+                        linewidth=0.8,
+                        zorder=6,
+                    )
+                    ax.add_patch(rect)
+                    # Label missing cells
+                    label_color = "black" if missing_color == "white" else "white"
+                    ax.annotate(f"{int(mrow['col'])}.{int(mrow['row'])}\n(no data)",
+                                (cx, cy),
+                                fontsize=6, ha="center", va="center",
+                                color=label_color, zorder=7)
+
             # Tick marks at actual column and row coordinates
-            ax.set_xticks(sorted(valid["col_coord"].unique()))
-            ax.set_xticklabels([f"Col {int(c/COL_SCALE)}\n({c:.1f}\")" for c in sorted(valid["col_coord"].unique())],
-                               fontsize=8)
-            ax.set_yticks(sorted(valid["row_coord"].unique()))
-            ax.set_yticklabels([f"Row {int(r/ROW_SCALE)}\n({r:.0f}\")" for r in sorted(valid["row_coord"].unique())],
-                               fontsize=8)
+            ax.set_xticks(all_col_coords)
+            ax.set_xticklabels(
+                [f"Col {int(c / COL_SCALE)}\n({c:.1f}\")" for c in all_col_coords],
+                fontsize=8
+            )
+            ax.set_yticks(all_row_coords)
+            ax.set_yticklabels(
+                [f"Row {int(r / ROW_SCALE)}\n({r:.0f}\")" for r in all_row_coords],
+                fontsize=8
+            )
 
             ax.set_xlabel("Column Position (in)", fontsize=11)
             ax.set_ylabel("Row Position (in)", fontsize=11)
-            ax.set_title(f"Spatial Heat Map – {title}", fontsize=13, fontweight="bold")
+            _pfx = f"{dataset_prefix} – " if dataset_prefix else ""
+            missing_note = f"  [{missing_color} = no data]" if not missing.empty else ""
+            ax.set_title(f"{_pfx}Spatial Heat Map – {title}{missing_note}",
+                         fontsize=13, fontweight="bold")
             ax.set_facecolor("#888888")
 
             plt.tight_layout()
@@ -1003,7 +1095,7 @@ class App(tk.Tk):
             plt.pause(0.1)
 
 
-    def _show_statistics(self, results, group_by="col", title_suffix="Column"):
+    def _show_statistics(self, results, group_by="col", title_suffix="Column", dataset_prefix=None):
         """
         Box plots + one-way ANOVA + Tukey HSD for each analysis parameter,
         grouped by column number or row number parsed from the test name.
@@ -1081,7 +1173,8 @@ class App(tk.Tk):
 
         fig, axes = plt.subplots(2, 3, figsize=(16, 10))
         axes = axes.flatten()
-        fig.suptitle(f"Parameter Comparison by {title_suffix} Number", fontsize=14, fontweight="bold")
+        _pfx = f"{dataset_prefix} – " if dataset_prefix else ""
+        fig.suptitle(f"{_pfx}Parameter Comparison by {title_suffix} Number", fontsize=14, fontweight="bold")
         fig.patch.set_facecolor("#f8f8f8")
 
         stat_lines = []  # collect text for the summary panel
@@ -1169,7 +1262,8 @@ class App(tk.Tk):
         plt.pause(0.1)
 
         win = tk.Toplevel(self)
-        win.title(f"Statistical Summary – by {title_suffix}")
+        _pfx = f"{dataset_prefix} – " if dataset_prefix else ""
+        win.title(f"{_pfx}Statistical Summary – by {title_suffix}")
 
         txt = tk.Text(win, width=60, height=30, font=("Courier", 9),
                       bg="#f8f8f8", relief=tk.FLAT, wrap=tk.NONE)
@@ -1196,10 +1290,11 @@ class App(tk.Tk):
         ttk.Button(win, text="Copy to Clipboard", command=copy_stats).grid(
             row=2, column=0, columnspan=2, pady=(0, 6))
 
-    def _show_results(self, results):
+    def _show_results(self, results, dataset_prefix=None):
         """Display analysis results in a separate scrollable table window."""
         win = tk.Toplevel(self)
-        win.title("Analysis Results")
+        _pfx = f"{dataset_prefix} – " if dataset_prefix else ""
+        win.title(f"{_pfx}Analysis Results")
 
         cols = ["Sample", "Initial Stiffness (lbF/in)",
                 "Secondary Stiffness (lbF/in)", "Tertiary Stiffness (lbF/in)",
