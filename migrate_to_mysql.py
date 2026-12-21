@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""
+Migrate Material_Testing_Unified_Results.xlsx -> MySQL (material_testing db).
+
+Run this against your FULL workbook (not the trimmed sample) on whatever
+machine you're installing MySQL on. It does NOT require the database to
+exist for --dry-run; for a real load, run rockwell_material_testing_schema.sql
+against your MySQL server first.
+
+Usage:
+    # 1. Validate only, no DB needed -- do this first, always.
+    python migrate_to_mysql.py --xlsx "Material Testing Unified Results.xlsx" --dry-run
+
+    # 2. Same, but save the problem rows to a file you can open in Excel.
+    python migrate_to_mysql.py --xlsx "Material Testing Unified Results.xlsx" \
+        --dry-run --report-csv problems.csv
+
+    # 3. Actually load into MySQL (schema must already exist -- run the .sql
+    #    file first). Rows that fail validation are skipped and reported,
+    #    not inserted -- the migration does not stop for them.
+    python migrate_to_mysql.py --xlsx "Material Testing Unified Results.xlsx" \
+        --host localhost --user ryan --database material_testing \
+        --report-csv problems.csv
+    (you'll be prompted for the MySQL password, or set MYSQL_PASSWORD env var)
+
+What "validation" checks, per specimen row:
+    - the entered Raw Specimen Code matches the concatenation of its own
+      component columns (Truck+Well+Position+PhysTestType+MaterialTestType+
+      Orientation+SampleNumber) -- same check as the old "Specimen Code Check"
+      column.
+    - the Raw Specimen Code is unique across the whole sheet -- same check as
+      the old "Specimen Unique Check" column.
+A row that fails either check is never inserted (the specimens table's own
+CHECK/UNIQUE constraints would reject it anyway) -- it's collected into the
+report instead, so you find out about legacy bad data on your own terms.
+"""
+import argparse
+import csv
+import getpass
+import os
+import sys
+from decimal import Decimal, InvalidOperation
+
+import openpyxl
+
+RAW_DATA_SHEET = "Raw Data"
+ASSOC_SHEETS = {
+    "Wall Pull Off": "wall_pull_off_tests",
+    "Pendulum Impact": "pendulum_impact_tests",
+    "Shuttle Impact": "shuttle_impact_tests",
+}
+
+
+def to_decimal(v):
+    if v is None or v == "":
+        return None
+    try:
+        return Decimal(str(v))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def to_int(v):
+    if v is None or v == "":
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def to_bool(v):
+    if isinstance(v, bool):
+        return v
+    if v is None or v == "":
+        return None
+    s = str(v).strip().upper()
+    if s in ("TRUE", "1", "YES", "Y"):
+        return True
+    if s in ("FALSE", "0", "NO", "N"):
+        return False
+    return None
+
+
+def read_raw_data(ws):
+    """Yields (row_number, record_dict) for every non-blank specimen row."""
+    for row in ws.iter_rows(min_row=2):
+        raw_code = row[0].value
+        if raw_code is None or str(raw_code).strip() == "":
+            continue  # blank padding row left over from trimming
+        rec = {
+            "row": row[0].row,
+            "raw_specimen_code": str(raw_code).strip(),
+            "product_size": row[1].value,
+            "truck_number": row[2].value,
+            "well_number": row[3].value,
+            "position_number": row[4].value,
+            "is_side": to_bool(row[5].value),
+            "physical_test_type": row[6].value,
+            "material_test_type": row[7].value,
+            "orientation": row[8].value,
+            "sample_number": to_int(row[9].value),
+            "thickness_mm": to_decimal(row[13].value),
+            "width_mm": to_decimal(row[14].value),
+            "strength_mpa": to_decimal(row[15].value),
+            "modulus_mpa": to_decimal(row[16].value),
+            "fiber_percentage": to_decimal(row[17].value),
+            "avg_fiber_length_mm": to_decimal(row[18].value),
+            "notes": row[19].value,
+        }
+        yield rec
+
+
+def expected_code(rec):
+    parts = [
+        rec["truck_number"],
+        rec["well_number"],
+        rec["position_number"],
+        rec["physical_test_type"],
+        rec["material_test_type"],
+        rec["orientation"],
+        rec["sample_number"],
+    ]
+    if any(p is None or str(p).strip() == "" for p in parts):
+        return None
+    return "".join(str(p).strip() for p in parts)
+
+
+def validate_raw_data(records):
+    """Returns (good_records, mismatch_rows, duplicate_rows)."""
+    seen = {}
+    mismatches = []
+    for rec in records:
+        exp = expected_code(rec)
+        if exp is None or exp != rec["raw_specimen_code"]:
+            mismatches.append(rec)
+            continue
+        seen.setdefault(rec["raw_specimen_code"], []).append(rec)
+
+    good = []
+    duplicates = []
+    for code, recs in seen.items():
+        if len(recs) > 1:
+            duplicates.extend(recs)
+        else:
+            good.append(recs[0])
+    return good, mismatches, duplicates
+
+
+def read_assoc_sheet(ws, kind):
+    """Yields (row_number, record_dict) for a Wall Pull Off / Pendulum / Shuttle tab."""
+    for row in ws.iter_rows(min_row=2):
+        truck = row[1].value
+        well = row[2].value
+        if truck is None or well is None or str(truck).strip() == "" or str(well).strip() == "":
+            continue  # blank padding row left over from trimming
+        rec = {
+            "row": row[0].row,
+            "product_size": row[0].value,
+            "truck_number": truck,
+            "well_number": well,
+        }
+        if kind == "wall_pull_off_tests":
+            rec["force_lb"] = to_decimal(row[3].value)
+            rec["temperature_f"] = to_decimal(row[4].value)
+        else:
+            rec["failure_size_in"] = to_decimal(row[3].value)
+            rec["failure_type"] = row[4].value
+            rec["impact_location"] = row[5].value
+            rec["impact_energy_j"] = to_decimal(row[6].value)
+            rec["momentum_kg_m_s"] = to_decimal(row[7].value)
+        yield rec
+
+
+def collect_parts(raw_good, assoc_records_by_sheet):
+    """Builds {(truck, well): product_size} from every sheet, first non-null wins."""
+    parts = {}
+    for rec in raw_good:
+        key = (str(rec["truck_number"]).strip(), str(rec["well_number"]).strip())
+        if key not in parts or parts[key] is None:
+            parts[key] = rec["product_size"]
+    for recs in assoc_records_by_sheet.values():
+        for rec in recs:
+            key = (str(rec["truck_number"]).strip(), str(rec["well_number"]).strip())
+            if key not in parts or parts[key] is None:
+                parts[key] = rec["product_size"]
+    return parts
+
+
+def write_report_csv(path, mismatches, duplicates):
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["issue", "row", "raw_specimen_code", "truck_number", "well_number",
+                    "position_number", "physical_test_type", "material_test_type",
+                    "orientation", "sample_number"])
+        for rec in mismatches:
+            w.writerow(["code_mismatch", rec["row"], rec["raw_specimen_code"],
+                        rec["truck_number"], rec["well_number"], rec["position_number"],
+                        rec["physical_test_type"], rec["material_test_type"],
+                        rec["orientation"], rec["sample_number"]])
+        for rec in duplicates:
+            w.writerow(["duplicate_code", rec["row"], rec["raw_specimen_code"],
+                        rec["truck_number"], rec["well_number"], rec["position_number"],
+                        rec["physical_test_type"], rec["material_test_type"],
+                        rec["orientation"], rec["sample_number"]])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--xlsx", required=True, help="Path to the FULL workbook")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Validate and summarize only; do not connect to MySQL")
+    ap.add_argument("--report-csv", help="Write problem rows to this CSV path")
+    ap.add_argument("--host", default="localhost")
+    ap.add_argument("--port", type=int, default=3306)
+    ap.add_argument("--user")
+    ap.add_argument("--database", default="material_testing")
+    args = ap.parse_args()
+
+    if not args.dry_run and not args.user:
+        ap.error("--user is required unless --dry-run")
+
+    print(f"Reading {args.xlsx} ...")
+    wb = openpyxl.load_workbook(args.xlsx, data_only=True)
+
+    raw_records = list(read_raw_data(wb[RAW_DATA_SHEET]))
+    print(f"  Raw Data: {len(raw_records)} specimen rows")
+
+    good, mismatches, duplicates = validate_raw_data(raw_records)
+    print(f"  Valid specimens:      {len(good)}")
+    print(f"  Code mismatches:      {len(mismatches)}")
+    print(f"  Duplicate codes:      {len(duplicates)}  ({len(set(r['raw_specimen_code'] for r in duplicates))} distinct codes)")
+
+    assoc_records = {}
+    for sheet_name, table_name in ASSOC_SHEETS.items():
+        if sheet_name not in wb.sheetnames:
+            print(f"  (sheet '{sheet_name}' not found, skipping)")
+            continue
+        recs = list(read_assoc_sheet(wb[sheet_name], table_name))
+        assoc_records[table_name] = recs
+        print(f"  {sheet_name}: {len(recs)} test rows")
+
+    if args.report_csv:
+        write_report_csv(args.report_csv, mismatches, duplicates)
+        print(f"  Problem rows written to {args.report_csv}")
+
+    parts = collect_parts(good, assoc_records)
+    print(f"  Distinct parts (Truck+Well): {len(parts)}")
+
+    if args.dry_run:
+        print("\n--dry-run: no database changes made.")
+        if mismatches or duplicates:
+            print("Review the report, fix the source data or confirm you're OK "
+                  "skipping these rows, then re-run without --dry-run to load.")
+        return
+
+    import mysql.connector  # imported late so --dry-run works without the package
+
+    password = os.environ.get("MYSQL_PASSWORD") or getpass.getpass(
+        f"MySQL password for {args.user}@{args.host}: ")
+    conn = mysql.connector.connect(host=args.host, port=args.port, user=args.user,
+                                    password=password, database=args.database)
+    cur = conn.cursor()
+
+    print("\nLoading parts ...")
+    for (truck, well), size in parts.items():
+        cur.execute(
+            """INSERT INTO parts (truck_number, well_number, product_size)
+               VALUES (%s, %s, %s)
+               ON DUPLICATE KEY UPDATE
+                 product_size = COALESCE(VALUES(product_size), product_size)""",
+            (truck, well, str(size) if size is not None else None),
+        )
+    conn.commit()
+    print(f"  {len(parts)} parts upserted.")
+
+    print("Loading specimens ...")
+    inserted, failed = 0, []
+    for rec in good:
+        try:
+            cur.execute(
+                """INSERT INTO specimens
+                     (truck_number, well_number, position_number, is_side,
+                      physical_test_type, material_test_type, orientation,
+                      sample_number, specimen_code, thickness_mm, width_mm,
+                      strength_mpa, modulus_mpa, fiber_percentage,
+                      avg_fiber_length_mm, notes)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (str(rec["truck_number"]).strip(), str(rec["well_number"]).strip(),
+                 str(rec["position_number"]).strip(), rec["is_side"],
+                 str(rec["physical_test_type"]).strip(), str(rec["material_test_type"]).strip(),
+                 str(rec["orientation"]).strip(), rec["sample_number"],
+                 rec["raw_specimen_code"], rec["thickness_mm"], rec["width_mm"],
+                 rec["strength_mpa"], rec["modulus_mpa"], rec["fiber_percentage"],
+                 rec["avg_fiber_length_mm"], rec["notes"]),
+            )
+            inserted += 1
+        except mysql.connector.Error as e:
+            failed.append((rec, str(e)))
+    conn.commit()
+    print(f"  {inserted} specimens inserted, {len(failed)} rejected by the database.")
+    for rec, err in failed[:20]:
+        print(f"    row {rec['row']} ({rec['raw_specimen_code']}): {err}")
+    if len(failed) > 20:
+        print(f"    ... and {len(failed) - 20} more")
+
+    for table_name, recs in assoc_records.items():
+        print(f"Loading {table_name} ...")
+        n = 0
+        for rec in recs:
+            truck = str(rec["truck_number"]).strip()
+            well = str(rec["well_number"]).strip()
+            if table_name == "wall_pull_off_tests":
+                cur.execute(
+                    """INSERT INTO wall_pull_off_tests
+                         (truck_number, well_number, force_lb, temperature_f)
+                       VALUES (%s,%s,%s,%s)""",
+                    (truck, well, rec["force_lb"], rec["temperature_f"]),
+                )
+            else:
+                cur.execute(
+                    f"""INSERT INTO {table_name}
+                         (truck_number, well_number, failure_size_in, failure_type,
+                          impact_location, impact_energy_j, momentum_kg_m_s)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                    (truck, well, rec["failure_size_in"], rec["failure_type"],
+                     rec["impact_location"], rec["impact_energy_j"], rec["momentum_kg_m_s"]),
+                )
+            n += 1
+        conn.commit()
+        print(f"  {n} rows inserted.")
+
+    cur.close()
+    conn.close()
+    print("\nDone.")
+
+
+if __name__ == "__main__":
+    main()
