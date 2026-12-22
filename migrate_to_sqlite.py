@@ -174,11 +174,49 @@ def resolve_record(rec):
     # numbers are already taken for a given specimen identity), not just this
     # one record.
     resolved["sample_number_inferred"] = False
+    # True only if try_fix_missing_physical_letter() or the duplicate-code
+    # resolver below has to change raw_specimen_code from what was actually
+    # typed -- kept for the report's audit trail, not stored in the database.
+    resolved["specimen_code_corrected"] = False
     # Physical Test Type and Orientation (for Tensile) are allowed to end up
     # permanently blank -- '' here means "not recorded," not "unresolved."
     resolved["physical_test_type"] = pick(rec["physical_test_type"], parsed["Physical Test Type"]) or ""
     resolved["orientation"] = pick(rec["orientation"], parsed["Orientation"]) or ""
     return resolved
+
+
+def try_fix_missing_physical_letter(rec):
+    """Mutates rec in place if its code is missing exactly the Physical Test
+    Type character the resolved column says it should have -- confirmed
+    2026-12-22: Physical Test Type was added to tracking after the code
+    convention was established, so when the column has a value the code
+    itself lacks, the column is assumed to be the more reliable source, and
+    the code is corrected to include it (rather than left flagged for manual
+    review, which is what happens to every OTHER kind of code/column
+    disagreement). Returns True if a correction was made. Only ever adds the
+    Physical Test Type character specifically -- a code missing some other
+    single character (e.g. Orientation) is a different situation that wasn't
+    confirmed to be safe to auto-fix, and stays flagged."""
+    phys = rec["physical_test_type"]
+    if not phys:
+        return False
+    probe = dict(rec)
+    probe["physical_test_type"] = ""
+    without_phys = expected_code(probe)
+    if without_phys is not None and without_phys == rec["raw_specimen_code"]:
+        rec["raw_specimen_code"] = expected_code(rec)  # same code, Physical Test Type restored
+        rec["specimen_code_corrected"] = True
+        return True
+    return False
+
+
+def specimen_identity_key(rec):
+    """The specimen's identity, excluding Sample Number: two records with the
+    same key are 'the same specimen, different sample' -- used both for
+    inferring a missing sample number and for resolving duplicate codes
+    below."""
+    return (rec["truck_number"], rec["well_number"], rec["position_number"],
+            rec["physical_test_type"], rec["material_test_type"], rec["orientation"])
 
 
 def infer_missing_sample_numbers(resolved_records):
@@ -195,10 +233,7 @@ def infer_missing_sample_numbers(resolved_records):
     Only considers a record eligible if truck/well/position/material_test_type
     are all already resolved; an otherwise-broken row isn't a candidate for
     this inference."""
-    def key_of(r):
-        return (r["truck_number"], r["well_number"], r["position_number"],
-                r["physical_test_type"], r["material_test_type"], r["orientation"])
-
+    key_of = specimen_identity_key
     taken = {}
     for r in resolved_records:
         if r["sample_number"] is not None:
@@ -298,37 +333,135 @@ def classify_mismatch(rec):
     return "code_differs_same_length"        # e.g. a transposed/substituted character
 
 
+def properties_key(rec):
+    """The measured material properties for a specimen -- used to tell
+    whether two rows sharing the same (duplicate) specimen_code are the same
+    test entered twice, or two genuinely different specimens that happened
+    to get coded identically."""
+    return (rec["thickness_mm"], rec["width_mm"], rec["strength_mpa"], rec["modulus_mpa"])
+
+
+def resolve_duplicate_group(recs, taken):
+    """recs: every resolved record sharing one specimen_code (len > 1).
+    taken: dict of specimen_identity_key -> set of sample numbers already
+    committed elsewhere in the dataset; mutated here so later groups see
+    this group's resolution too.
+
+    Confirmed 2026-12-22:
+    - If every row in the group has identical measured properties, they're
+      the same test entered more than once -- keep one, drop the rest.
+    - If the properties genuinely differ, these are two different specimens
+      that got coded identically. Check whether a sibling with the *other*
+      sample number (1<->2) already exists elsewhere for this exact specimen
+      identity; if not, renumber one of them to that other sample number
+      (which one doesn't matter -- these are neighboring specimens expected
+      to be nearly identical). If a sibling with the other number already
+      exists, renumbering would just create a new conflict there, so this
+      group is left for manual review instead.
+    - If there are 3+ distinct property sets under one code, there's no
+      third sample number to assign them to (schema only allows 1 or 2) --
+      left for manual review after deduplicating any exact repeats within
+      each property set.
+
+    Returns (resolved, unresolved, log_entries): resolved rows go straight
+    into 'good'; unresolved rows are reported the same as before (unchanged,
+    for you to look at by hand); log_entries describe what automatic action
+    was taken, for the report's audit trail."""
+    clusters = {}
+    for r in recs:
+        clusters.setdefault(properties_key(r), []).append(r)
+
+    reps = []
+    log_entries = []
+    for group in clusters.values():
+        reps.append(group[0])
+        for extra in group[1:]:
+            log_entries.append(("duplicate_deduplicated_exact", extra))
+
+    if len(reps) == 1:
+        ident = specimen_identity_key(reps[0])
+        taken.setdefault(ident, set()).add(int(reps[0]["sample_number"]))
+        return reps, [], log_entries
+
+    if len(reps) == 2:
+        ident = specimen_identity_key(reps[0])  # same for both -- they share one code
+        current_sample = int(reps[0]["sample_number"])
+        other_sample = 2 if current_sample == 1 else 1
+        already_taken = taken.setdefault(ident, set())
+        already_taken.add(current_sample)
+        if other_sample in already_taken:
+            # A sibling with the other sample number already exists for this
+            # identity -- renumbering would just create a new conflict there.
+            return [], recs, log_entries
+        keep, renumber = reps[0], reps[1]
+        renumber["sample_number"] = other_sample
+        renumber["sample_number_inferred"] = False
+        renumber["raw_specimen_code"] = expected_code(renumber)
+        renumber["specimen_code_corrected"] = True
+        already_taken.add(other_sample)
+        log_entries.append(("duplicate_renumbered", renumber))
+        return [keep, renumber], [], log_entries
+
+    # 3+ distinct property sets sharing one code -- no third sample number
+    # exists to assign them to; left for manual review.
+    return [], reps, log_entries
+
+
 def validate_raw_data(records):
-    """Returns (good_records, mismatch_rows, duplicate_rows). Each record is
-    passed through resolve_record() first, so a blank column that's
-    recoverable from the code gets filled in before validation. Then
-    infer_missing_sample_numbers() runs once over the WHOLE resolved set
-    (it needs to see every record to know which sample numbers are already
-    taken for a given specimen identity) before any row is judged valid or
-    not. The records returned here (including in 'good') carry the resolved
-    (and possibly inferred) values, not the original possibly-blank column
-    values, since those are what should actually get inserted into the
-    database."""
+    """Returns (good_records, mismatch_rows, duplicate_rows, log_entries).
+    Each record is passed through resolve_record() first, so a blank column
+    that's recoverable from the code gets filled in before validation. Then
+    infer_missing_sample_numbers() runs once over the WHOLE resolved set (it
+    needs to see every record to know which sample numbers are already taken
+    for a given specimen identity), followed by
+    try_fix_missing_physical_letter() per row. Only then is each row judged
+    valid or not. Rows sharing a specimen_code are resolved via
+    resolve_duplicate_group() rather than automatically treated as a
+    problem. The records returned here (including in 'good') carry the
+    resolved/inferred/corrected values, not the original column values,
+    since those are what should actually get inserted into the database."""
     resolved_records = [resolve_record(rec) for rec in records]
     infer_missing_sample_numbers(resolved_records)
+    log_entries = []
+    for rec in resolved_records:
+        if try_fix_missing_physical_letter(rec):
+            log_entries.append(("auto_corrected_physical_letter", rec))
+
+    mismatches = []
+    code_matched = []
+    for rec in resolved_records:
+        exp = expected_code(rec)
+        if exp is None or exp != rec["raw_specimen_code"]:
+            mismatches.append(rec)
+        else:
+            code_matched.append(rec)
 
     seen = {}
-    mismatches = []
-    for resolved in resolved_records:
-        exp = expected_code(resolved)
-        if exp is None or exp != resolved["raw_specimen_code"]:
-            mismatches.append(resolved)
-            continue
-        seen.setdefault(resolved["raw_specimen_code"], []).append(resolved)
+    for rec in code_matched:
+        seen.setdefault(rec["raw_specimen_code"], []).append(rec)
 
     good = []
     duplicates = []
-    for code, recs in seen.items():
-        if len(recs) > 1:
-            duplicates.extend(recs)
-        else:
-            good.append(recs[0])
-    return good, mismatches, duplicates
+    taken = {}
+
+    singleton_codes = [code for code, recs in seen.items() if len(recs) == 1]
+    multi_codes = [code for code, recs in seen.items() if len(recs) > 1]
+
+    for code in singleton_codes:
+        rec = seen[code][0]
+        good.append(rec)
+        taken.setdefault(specimen_identity_key(rec), set()).add(int(rec["sample_number"]))
+
+    # Deterministic order -- by the lowest original row number in each group
+    # -- so results don't depend on dict/hash ordering.
+    multi_codes.sort(key=lambda code: min(r["row"] for r in seen[code]))
+    for code in multi_codes:
+        resolved_reps, unresolved, entries = resolve_duplicate_group(seen[code], taken)
+        good.extend(resolved_reps)
+        duplicates.extend(unresolved)
+        log_entries.extend(entries)
+
+    return good, mismatches, duplicates, log_entries
 
 
 def read_assoc_sheet(ws, kind):
@@ -371,7 +504,7 @@ def collect_parts(raw_good, assoc_records_by_sheet):
     return parts
 
 
-def write_report_csv(path, mismatches, duplicates):
+def write_report_csv(path, mismatches, duplicates, log_entries=()):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["issue", "likely_cause", "row", "raw_specimen_code", "truck_number",
@@ -384,6 +517,15 @@ def write_report_csv(path, mismatches, duplicates):
                         rec["orientation"], rec["sample_number"]])
         for rec in duplicates:
             w.writerow(["duplicate_code", "", rec["row"], rec["raw_specimen_code"],
+                        rec["truck_number"], rec["well_number"], rec["position_number"],
+                        rec["physical_test_type"], rec["material_test_type"],
+                        rec["orientation"], rec["sample_number"]])
+        # Audit trail: rows that were NOT left as problems because they were
+        # automatically corrected instead -- a missing Physical Test Type
+        # letter restored, an exact duplicate dropped, or a duplicate's
+        # sample number reassigned. Still worth a look, just not a problem.
+        for issue, rec in log_entries:
+            w.writerow([issue, "", rec["row"], rec["raw_specimen_code"],
                         rec["truck_number"], rec["well_number"], rec["position_number"],
                         rec["physical_test_type"], rec["material_test_type"],
                         rec["orientation"], rec["sample_number"]])
@@ -407,9 +549,11 @@ def main():
     raw_records = list(read_raw_data(wb[RAW_DATA_SHEET]))
     print(f"  Raw Data: {len(raw_records)} specimen rows")
 
-    good, mismatches, duplicates = validate_raw_data(raw_records)
+    good, mismatches, duplicates, log_entries = validate_raw_data(raw_records)
     n_inferred = sum(1 for rec in good if rec.get("sample_number_inferred"))
-    print(f"  Valid specimens:      {len(good)}  ({n_inferred} with an inferred sample number)")
+    n_corrected = sum(1 for rec in good if rec.get("specimen_code_corrected"))
+    print(f"  Valid specimens:      {len(good)}  ({n_inferred} with an inferred sample number, "
+          f"{n_corrected} with an auto-corrected code)")
     print(f"  Code mismatches:      {len(mismatches)}")
     if mismatches:
         causes = {}
@@ -418,7 +562,15 @@ def main():
             causes[cause] = causes.get(cause, 0) + 1
         for cause, count in sorted(causes.items(), key=lambda kv: -kv[1]):
             print(f"    - {cause}: {count}")
-    print(f"  Duplicate codes:      {len(duplicates)}  ({len(set(r['raw_specimen_code'] for r in duplicates))} distinct codes)")
+    print(f"  Duplicate codes (unresolved): {len(duplicates)}  "
+          f"({len(set(r['raw_specimen_code'] for r in duplicates))} distinct codes)")
+    if log_entries:
+        action_counts = {}
+        for issue, _ in log_entries:
+            action_counts[issue] = action_counts.get(issue, 0) + 1
+        print(f"  Automatic corrections:  {len(log_entries)}")
+        for issue, count in sorted(action_counts.items(), key=lambda kv: -kv[1]):
+            print(f"    - {issue}: {count}")
 
     assoc_records = {}
     for sheet_name, table_name in ASSOC_SHEETS.items():
@@ -430,7 +582,7 @@ def main():
         print(f"  {sheet_name}: {len(recs)} test rows")
 
     if args.report_csv:
-        write_report_csv(args.report_csv, mismatches, duplicates)
+        write_report_csv(args.report_csv, mismatches, duplicates, log_entries)
         print(f"  Problem rows written to {args.report_csv}")
 
     parts = collect_parts(good, assoc_records)
