@@ -92,7 +92,7 @@ def start_filter(load_column, target_value=10, zero_value=0):
 
 
 def recalculate_distance(df, rate):
-    df.reset_index(drop=True, inplace=True)
+    df.index = pd.RangeIndex(len(df))
     recalculated_distance = np.zeros(len(df))
     for i in range(len(df)):
         if i == 0:
@@ -109,7 +109,6 @@ def find_zero_distance(df):
     dfnew = df[['Recalculated Distance [mm]', 'Savitzky-Golay Smoothed Load [N]']].copy()
     new_row = pd.DataFrame({'Recalculated Distance [mm]': [x], 'Savitzky-Golay Smoothed Load [N]': [0.0]})
     dfnew = pd.concat([new_row, dfnew], ignore_index=True)
-    dfnew.reset_index(drop=True, inplace=True)
     return dfnew
 
 
