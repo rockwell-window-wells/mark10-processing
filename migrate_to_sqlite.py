@@ -205,6 +205,29 @@ def expected_code(rec):
     return "".join(str(p).strip() for p in parts)
 
 
+def classify_mismatch(rec):
+    """Best-effort label for *why* a row failed validation, so 476 mismatch
+    rows can be triaged as a handful of patterns instead of read one by one.
+    Purely diagnostic -- doesn't change whether the row is treated as good
+    or bad, just adds a 'likely_cause' column to the report."""
+    if rec["position_number"] is None or str(rec["position_number"]).strip() == "":
+        return "position_unresolvable"
+    if rec["sample_number"] is None or str(rec["sample_number"]).strip() == "":
+        return "sample_number_unresolvable"
+
+    exp = "".join(str(p).strip() for p in [
+        rec["truck_number"], rec["well_number"], rec["position_number"],
+        rec["physical_test_type"], rec["material_test_type"],
+        rec["orientation"], rec["sample_number"],
+    ])
+    code = rec["raw_specimen_code"]
+    if len(code) > len(exp):
+        return "code_longer_than_expected"   # e.g. a duplicated/extra character
+    if len(code) < len(exp):
+        return "code_shorter_than_expected"  # e.g. a component letter dropped from the code
+    return "code_differs_same_length"        # e.g. a transposed/substituted character
+
+
 def validate_raw_data(records):
     """Returns (good_records, mismatch_rows, duplicate_rows). Each record is
     passed through resolve_record() first, so a blank column that's
@@ -275,16 +298,16 @@ def collect_parts(raw_good, assoc_records_by_sheet):
 def write_report_csv(path, mismatches, duplicates):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["issue", "row", "raw_specimen_code", "truck_number", "well_number",
-                    "position_number", "physical_test_type", "material_test_type",
-                    "orientation", "sample_number"])
+        w.writerow(["issue", "likely_cause", "row", "raw_specimen_code", "truck_number",
+                    "well_number", "position_number", "physical_test_type",
+                    "material_test_type", "orientation", "sample_number"])
         for rec in mismatches:
-            w.writerow(["code_mismatch", rec["row"], rec["raw_specimen_code"],
+            w.writerow(["code_mismatch", classify_mismatch(rec), rec["row"], rec["raw_specimen_code"],
                         rec["truck_number"], rec["well_number"], rec["position_number"],
                         rec["physical_test_type"], rec["material_test_type"],
                         rec["orientation"], rec["sample_number"]])
         for rec in duplicates:
-            w.writerow(["duplicate_code", rec["row"], rec["raw_specimen_code"],
+            w.writerow(["duplicate_code", "", rec["row"], rec["raw_specimen_code"],
                         rec["truck_number"], rec["well_number"], rec["position_number"],
                         rec["physical_test_type"], rec["material_test_type"],
                         rec["orientation"], rec["sample_number"]])
@@ -311,6 +334,13 @@ def main():
     good, mismatches, duplicates = validate_raw_data(raw_records)
     print(f"  Valid specimens:      {len(good)}")
     print(f"  Code mismatches:      {len(mismatches)}")
+    if mismatches:
+        causes = {}
+        for rec in mismatches:
+            cause = classify_mismatch(rec)
+            causes[cause] = causes.get(cause, 0) + 1
+        for cause, count in sorted(causes.items(), key=lambda kv: -kv[1]):
+            print(f"    - {cause}: {count}")
     print(f"  Duplicate codes:      {len(duplicates)}  ({len(set(r['raw_specimen_code'] for r in duplicates))} distinct codes)")
 
     assoc_records = {}
