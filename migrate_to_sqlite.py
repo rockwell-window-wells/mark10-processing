@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
 """
-Migrate Material_Testing_Unified_Results.xlsx -> MySQL (material_testing db).
+Migrate Material_Testing_Unified_Results.xlsx -> SQLite (material_testing.db).
 
-Run this against your FULL workbook (not the trimmed sample) on whatever
-machine you're installing MySQL on. It does NOT require the database to
-exist for --dry-run; for a real load, run rockwell_material_testing_schema.sql
-against your MySQL server first.
+Run this against your FULL workbook (not the trimmed sample). It does NOT
+require the database to exist for --dry-run; for a real load, run
+rockwell_material_testing_schema.sql against the target .db file first:
+
+    sqlite3 /home/engineering/material_testing/material_testing.db \
+        < rockwell_material_testing_schema.sql
 
 Usage:
     # 1. Validate only, no DB needed -- do this first, always.
-    python migrate_to_mysql.py --xlsx "Material Testing Unified Results.xlsx" --dry-run
+    python migrate_to_sqlite.py --xlsx "Material Testing Unified Results.xlsx" --dry-run
 
     # 2. Same, but save the problem rows to a file you can open in Excel.
-    python migrate_to_mysql.py --xlsx "Material Testing Unified Results.xlsx" \
+    python migrate_to_sqlite.py --xlsx "Material Testing Unified Results.xlsx" \
         --dry-run --report-csv problems.csv
 
-    # 3. Actually load into MySQL (schema must already exist -- run the .sql
+    # 3. Actually load into SQLite (schema must already exist -- run the .sql
     #    file first). Rows that fail validation are skipped and reported,
     #    not inserted -- the migration does not stop for them.
-    python migrate_to_mysql.py --xlsx "Material Testing Unified Results.xlsx" \
-        --host localhost --user ryan --database material_testing \
+    python migrate_to_sqlite.py --xlsx "Material Testing Unified Results.xlsx" \
+        --db-path "/home/engineering/material_testing/material_testing.db" \
         --report-csv problems.csv
-    (you'll be prompted for the MySQL password, or set MYSQL_PASSWORD env var)
 
 What "validation" checks, per specimen row:
     - the entered Raw Specimen Code matches the concatenation of its own
@@ -36,7 +37,6 @@ report instead, so you find out about legacy bad data on your own terms.
 """
 import argparse
 import csv
-import getpass
 import os
 import sys
 from decimal import Decimal, InvalidOperation
@@ -210,16 +210,12 @@ def main():
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--xlsx", required=True, help="Path to the FULL workbook")
     ap.add_argument("--dry-run", action="store_true",
-                    help="Validate and summarize only; do not connect to MySQL")
+                    help="Validate and summarize only; do not touch the SQLite file")
     ap.add_argument("--report-csv", help="Write problem rows to this CSV path")
-    ap.add_argument("--host", default="localhost")
-    ap.add_argument("--port", type=int, default=3306)
-    ap.add_argument("--user")
-    ap.add_argument("--database", default="material_testing")
+    ap.add_argument("--db-path", default="/home/engineering/material_testing/material_testing.db",
+                    help="Path to the SQLite database file "
+                         "(default /home/engineering/material_testing/material_testing.db)")
     args = ap.parse_args()
-
-    if not args.dry_run and not args.user:
-        ap.error("--user is required unless --dry-run")
 
     print(f"Reading {args.xlsx} ...")
     wb = openpyxl.load_workbook(args.xlsx, data_only=True)
@@ -255,21 +251,24 @@ def main():
                   "skipping these rows, then re-run without --dry-run to load.")
         return
 
-    import mysql.connector  # imported late so --dry-run works without the package
+    import sqlite3  # imported late so --dry-run never needs it (it's stdlib anyway, but keeps the pattern consistent)
 
-    password = os.environ.get("MYSQL_PASSWORD") or getpass.getpass(
-        f"MySQL password for {args.user}@{args.host}: ")
-    conn = mysql.connector.connect(host=args.host, port=args.port, user=args.user,
-                                    password=password, database=args.database)
+    if not os.path.exists(args.db_path):
+        print(f"\n{args.db_path} does not exist yet. Create it first with:\n"
+              f"  sqlite3 {args.db_path} < rockwell_material_testing_schema.sql")
+        sys.exit(1)
+
+    conn = sqlite3.connect(args.db_path)
+    conn.execute("PRAGMA foreign_keys = ON")
     cur = conn.cursor()
 
     print("\nLoading parts ...")
     for (truck, well), size in parts.items():
         cur.execute(
             """INSERT INTO parts (truck_number, well_number, product_size)
-               VALUES (%s, %s, %s)
-               ON DUPLICATE KEY UPDATE
-                 product_size = COALESCE(VALUES(product_size), product_size)""",
+               VALUES (?, ?, ?)
+               ON CONFLICT(truck_number, well_number) DO UPDATE SET
+                 product_size = COALESCE(excluded.product_size, parts.product_size)""",
             (truck, well, str(size) if size is not None else None),
         )
     conn.commit()
@@ -286,17 +285,23 @@ def main():
                       sample_number, specimen_code, thickness_mm, width_mm,
                       strength_mpa, modulus_mpa, fiber_percentage,
                       avg_fiber_length_mm, notes)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (str(rec["truck_number"]).strip(), str(rec["well_number"]).strip(),
-                 str(rec["position_number"]).strip(), rec["is_side"],
+                 str(rec["position_number"]).strip(),
+                 None if rec["is_side"] is None else int(rec["is_side"]),
                  str(rec["physical_test_type"]).strip(), str(rec["material_test_type"]).strip(),
                  str(rec["orientation"]).strip(), rec["sample_number"],
-                 rec["raw_specimen_code"], rec["thickness_mm"], rec["width_mm"],
-                 rec["strength_mpa"], rec["modulus_mpa"], rec["fiber_percentage"],
-                 rec["avg_fiber_length_mm"], rec["notes"]),
+                 rec["raw_specimen_code"],
+                 float(rec["thickness_mm"]) if rec["thickness_mm"] is not None else None,
+                 float(rec["width_mm"]) if rec["width_mm"] is not None else None,
+                 float(rec["strength_mpa"]) if rec["strength_mpa"] is not None else None,
+                 float(rec["modulus_mpa"]) if rec["modulus_mpa"] is not None else None,
+                 float(rec["fiber_percentage"]) if rec["fiber_percentage"] is not None else None,
+                 float(rec["avg_fiber_length_mm"]) if rec["avg_fiber_length_mm"] is not None else None,
+                 rec["notes"]),
             )
             inserted += 1
-        except mysql.connector.Error as e:
+        except sqlite3.IntegrityError as e:
             failed.append((rec, str(e)))
     conn.commit()
     print(f"  {inserted} specimens inserted, {len(failed)} rejected by the database.")
@@ -315,17 +320,22 @@ def main():
                 cur.execute(
                     """INSERT INTO wall_pull_off_tests
                          (truck_number, well_number, force_lb, temperature_f)
-                       VALUES (%s,%s,%s,%s)""",
-                    (truck, well, rec["force_lb"], rec["temperature_f"]),
+                       VALUES (?,?,?,?)""",
+                    (truck, well,
+                     float(rec["force_lb"]) if rec["force_lb"] is not None else None,
+                     float(rec["temperature_f"]) if rec["temperature_f"] is not None else None),
                 )
             else:
                 cur.execute(
                     f"""INSERT INTO {table_name}
                          (truck_number, well_number, failure_size_in, failure_type,
                           impact_location, impact_energy_j, momentum_kg_m_s)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                    (truck, well, rec["failure_size_in"], rec["failure_type"],
-                     rec["impact_location"], rec["impact_energy_j"], rec["momentum_kg_m_s"]),
+                        VALUES (?,?,?,?,?,?,?)""",
+                    (truck, well,
+                     float(rec["failure_size_in"]) if rec["failure_size_in"] is not None else None,
+                     rec["failure_type"], rec["impact_location"],
+                     float(rec["impact_energy_j"]) if rec["impact_energy_j"] is not None else None,
+                     float(rec["momentum_kg_m_s"]) if rec["momentum_kg_m_s"] is not None else None),
                 )
             n += 1
         conn.commit()

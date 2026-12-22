@@ -1,13 +1,15 @@
 """
 Thin, dependency-light wrapper for writing material test results straight into
-the material_testing MySQL database, instead of pasting values into the Excel
-workbook / Google Sheet by hand.
+the material_testing SQLite database, instead of pasting values into the
+Excel workbook / Google Sheet by hand.
+
+Uses Python's built-in sqlite3 module -- nothing to install.
 
 Usage, once a specimen's properties have been computed:
 
     from specimen_writer import SpecimenWriter
 
-    writer = SpecimenWriter(host="localhost", user="ryan", password=..., database="material_testing")
+    writer = SpecimenWriter("/home/engineering/material_testing/material_testing.db")
 
     writer.ensure_part(truck_number="T115", well_number="W9", product_size="6038")
 
@@ -23,13 +25,13 @@ Usage, once a specimen's properties have been computed:
 
     writer.close()
 
-insert_specimen()/upsert_specimen() raise mysql.connector.Error (specifically
-IntegrityError) if the code fails the database's own code-match or uniqueness
-check -- same protection migrate_to_mysql.py relies on. Catch it per-specimen
-if you want to log a bad computation and keep processing the rest of the run,
-rather than letting one bad specimen stop the batch.
+insert_specimen()/upsert_specimen() raise sqlite3.IntegrityError if the code
+fails the database's own code-match or uniqueness check -- same protection
+migrate_to_sqlite.py relies on. Catch it per-specimen if you want to log a
+bad computation and keep processing the rest of the run, rather than letting
+one bad specimen stop the batch.
 """
-import mysql.connector
+import sqlite3
 
 
 _SPECIMEN_FIELDS = [
@@ -41,12 +43,17 @@ _SPECIMEN_FIELDS = [
 ]
 
 
+def _to_sqlite_bool(v):
+    """SQLite has no native boolean -- store as 0/1/NULL."""
+    if v is None:
+        return None
+    return 1 if v else 0
+
+
 class SpecimenWriter:
-    def __init__(self, host, user, password, database, port=3306, autocommit=True):
-        self.conn = mysql.connector.connect(
-            host=host, port=port, user=user, password=password,
-            database=database, autocommit=autocommit,
-        )
+    def __init__(self, db_path):
+        self.conn = sqlite3.connect(db_path)
+        self.conn.execute("PRAGMA foreign_keys = ON")
         self.cur = self.conn.cursor()
 
     def ensure_part(self, truck_number, well_number, product_size=None):
@@ -54,11 +61,12 @@ class SpecimenWriter:
         it was previously unknown. Safe to call before every specimen write."""
         self.cur.execute(
             """INSERT INTO parts (truck_number, well_number, product_size)
-               VALUES (%s, %s, %s)
-               ON DUPLICATE KEY UPDATE
-                 product_size = COALESCE(VALUES(product_size), product_size)""",
+               VALUES (?, ?, ?)
+               ON CONFLICT(truck_number, well_number) DO UPDATE SET
+                 product_size = COALESCE(excluded.product_size, parts.product_size)""",
             (truck_number, well_number, product_size),
         )
+        self.conn.commit()
 
     def insert_specimen(self, *, truck_number, well_number, position_number,
                          is_side, physical_test_type, material_test_type,
@@ -69,16 +77,18 @@ class SpecimenWriter:
                          curve_file_path=None, fiber_percentage=None,
                          avg_fiber_length_mm=None, notes=None):
         """Plain INSERT -- fails with IntegrityError on a duplicate specimen_code.
-        Use this for a first-time bulk load (e.g. migrate_to_mysql.py). For the
+        Use this for a first-time bulk load (e.g. migrate_to_sqlite.py). For the
         automated ingester, which may see the same specimen again on a
         reprocess, use upsert_specimen() instead."""
         values = dict(locals())
         values.pop("self")
+        values["is_side"] = _to_sqlite_bool(values["is_side"])
         self.cur.execute(
             f"""INSERT INTO specimens ({", ".join(_SPECIMEN_FIELDS)})
-                VALUES ({", ".join(["%s"] * len(_SPECIMEN_FIELDS))})""",
+                VALUES ({", ".join(["?"] * len(_SPECIMEN_FIELDS))})""",
             tuple(values[f] for f in _SPECIMEN_FIELDS),
         )
+        self.conn.commit()
         return self.cur.lastrowid
 
     def upsert_specimen(self, *, truck_number, well_number, position_number,
@@ -89,7 +99,7 @@ class SpecimenWriter:
                          chord_strain_start=None, chord_strain_end=None,
                          curve_file_path=None, fiber_percentage=None,
                          avg_fiber_length_mm=None, notes=None):
-        """INSERT ... ON DUPLICATE KEY UPDATE, keyed on specimen_code. Use this
+        """INSERT ... ON CONFLICT DO UPDATE, keyed on specimen_code. Use this
         for the automated ingester: a first-time run inserts normally, and a
         later reprocess (e.g. with a different chord modulus strain window)
         updates the measured/computed fields on the existing row in place
@@ -100,20 +110,22 @@ class SpecimenWriter:
         reprocess could legitimately produce a new value for."""
         values = dict(locals())
         values.pop("self")
+        values["is_side"] = _to_sqlite_bool(values["is_side"])
         self.cur.execute(
             f"""INSERT INTO specimens ({", ".join(_SPECIMEN_FIELDS)})
-                VALUES ({", ".join(["%s"] * len(_SPECIMEN_FIELDS))})
-                ON DUPLICATE KEY UPDATE
-                  thickness_mm = VALUES(thickness_mm),
-                  width_mm = VALUES(width_mm),
-                  strength_mpa = VALUES(strength_mpa),
-                  modulus_mpa = VALUES(modulus_mpa),
-                  modulus_regression_mpa = VALUES(modulus_regression_mpa),
-                  chord_strain_start = VALUES(chord_strain_start),
-                  chord_strain_end = VALUES(chord_strain_end),
-                  curve_file_path = VALUES(curve_file_path)""",
+                VALUES ({", ".join(["?"] * len(_SPECIMEN_FIELDS))})
+                ON CONFLICT(specimen_code) DO UPDATE SET
+                  thickness_mm = excluded.thickness_mm,
+                  width_mm = excluded.width_mm,
+                  strength_mpa = excluded.strength_mpa,
+                  modulus_mpa = excluded.modulus_mpa,
+                  modulus_regression_mpa = excluded.modulus_regression_mpa,
+                  chord_strain_start = excluded.chord_strain_start,
+                  chord_strain_end = excluded.chord_strain_end,
+                  curve_file_path = excluded.curve_file_path""",
             tuple(values[f] for f in _SPECIMEN_FIELDS),
         )
+        self.conn.commit()
         return self.cur.lastrowid
 
     def insert_wall_pull_off(self, *, truck_number, well_number, force_lb=None,
@@ -121,9 +133,10 @@ class SpecimenWriter:
         self.cur.execute(
             """INSERT INTO wall_pull_off_tests
                  (truck_number, well_number, force_lb, temperature_f)
-               VALUES (%s,%s,%s,%s)""",
+               VALUES (?,?,?,?)""",
             (truck_number, well_number, force_lb, temperature_f),
         )
+        self.conn.commit()
         return self.cur.lastrowid
 
     def insert_impact_test(self, table, *, truck_number, well_number,
@@ -137,10 +150,11 @@ class SpecimenWriter:
             f"""INSERT INTO {table}
                   (truck_number, well_number, failure_size_in, failure_type,
                    impact_location, impact_energy_j, momentum_kg_m_s)
-                VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                VALUES (?,?,?,?,?,?,?)""",
             (truck_number, well_number, failure_size_in, failure_type,
              impact_location, impact_energy_j, momentum_kg_m_s),
         )
+        self.conn.commit()
         return self.cur.lastrowid
 
     # ---- processed_log_files registry (replaces processing_registry.csv) ----
@@ -149,36 +163,40 @@ class SpecimenWriter:
         """Returns (status, attempt_count) for a previously-seen source_file,
         or None if it has never been attempted."""
         self.cur.execute(
-            "SELECT status, attempt_count FROM processed_log_files WHERE source_file = %s",
+            "SELECT status, attempt_count FROM processed_log_files WHERE source_file = ?",
             (source_file,),
         )
         row = self.cur.fetchone()
-        return row if row else None
+        return tuple(row) if row else None
 
     def mark_log_file_success(self, source_file, test_type, specimen_code):
         self.cur.execute(
             """INSERT INTO processed_log_files
-                 (source_file, test_type, specimen_code, status, attempt_count)
-               VALUES (%s, %s, %s, 'success', 1)
-               ON DUPLICATE KEY UPDATE
-                 specimen_code = VALUES(specimen_code),
+                 (source_file, test_type, specimen_code, status, attempt_count, processed_at)
+               VALUES (?, ?, ?, 'success', 1, CURRENT_TIMESTAMP)
+               ON CONFLICT(source_file) DO UPDATE SET
+                 specimen_code = excluded.specimen_code,
                  status = 'success',
                  error_message = NULL,
-                 attempt_count = attempt_count + 1""",
+                 attempt_count = attempt_count + 1,
+                 processed_at = CURRENT_TIMESTAMP""",
             (source_file, test_type, specimen_code),
         )
+        self.conn.commit()
 
     def mark_log_file_error(self, source_file, test_type, error_message):
         self.cur.execute(
             """INSERT INTO processed_log_files
-                 (source_file, test_type, status, error_message, attempt_count)
-               VALUES (%s, %s, 'error', %s, 1)
-               ON DUPLICATE KEY UPDATE
+                 (source_file, test_type, status, error_message, attempt_count, processed_at)
+               VALUES (?, ?, 'error', ?, 1, CURRENT_TIMESTAMP)
+               ON CONFLICT(source_file) DO UPDATE SET
                  status = 'error',
-                 error_message = VALUES(error_message),
-                 attempt_count = attempt_count + 1""",
+                 error_message = excluded.error_message,
+                 attempt_count = attempt_count + 1,
+                 processed_at = CURRENT_TIMESTAMP""",
             (source_file, test_type, str(error_message)[:500]),
         )
+        self.conn.commit()
 
     def close(self):
         self.cur.close()

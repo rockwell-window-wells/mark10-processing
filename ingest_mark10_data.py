@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Automated Mark 10 data ingestion -> material_testing MySQL database.
+Automated Mark 10 data ingestion -> material_testing SQLite database.
 
 Replaces the manual process_data.py workflow (Tkinter GUI, Tensile_results.csv
 / Flexural_results.csv, processing_registry.csv, copy-paste into the sheet)
@@ -21,30 +21,27 @@ Usage:
     # One-time (or ad hoc): see what would happen, no DB writes, no files
     # written anywhere.
     python ingest_mark10_data.py \
-        --tensile-dir  "/home/ryan/mark10_incoming/Tensile Tests" \
-        --flexural-dir "/home/ryan/mark10_incoming/Flexural Tests" \
+        --tensile-dir  "/home/engineering/mark10_incoming/Tensile_Tests" \
+        --flexural-dir "/home/engineering/mark10_incoming/Flexural_Tests" \
         --dry-run
 
     # Normal run (e.g. from cron every 10-15 minutes): processes only files
     # not already in processed_log_files.
     python ingest_mark10_data.py \
-        --tensile-dir  "/home/ryan/mark10_incoming/Tensile Tests" \
-        --flexural-dir "/home/ryan/mark10_incoming/Flexural Tests" \
-        --host localhost --user ryan --database material_testing
+        --tensile-dir  "/home/engineering/mark10_incoming/Tensile_Tests" \
+        --flexural-dir "/home/engineering/mark10_incoming/Flexural_Tests" \
+        --db-path "/home/engineering/material_testing/material_testing.db"
 
     # Reprocess everything in the tensile folder with a different chord
     # modulus strain window (e.g. to compare against the toe-corrected
     # default). Updates existing specimen rows in place (upsert), it does
     # not duplicate them.
     python ingest_mark10_data.py \
-        --tensile-dir "/home/ryan/mark10_incoming/Tensile Tests" \
-        --host localhost --user ryan --database material_testing \
+        --tensile-dir "/home/engineering/mark10_incoming/Tensile_Tests" \
+        --db-path "/home/engineering/material_testing/material_testing.db" \
         --reprocess --tensile-strain-start 0.0005 --tensile-strain-end 0.0025
-
-Set MYSQL_PASSWORD in the environment, or you'll be prompted.
 """
 import argparse
-import getpass
 import logging
 import os
 import re
@@ -341,8 +338,8 @@ def list_log_rsl_files(directory):
     return df
 
 
-def save_curve_csv(directory, specimen_code, specimen_info, dfdata):
-    out_dir = os.path.join(directory, "Processed Test Data", "curves")
+def save_curve_csv(directory, specimen_code, specimen_info, dfdata, output_subdir):
+    out_dir = os.path.join(directory, output_subdir, "curves")
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{specimen_code}.csv")
     with open(path, 'w') as f:
@@ -354,7 +351,7 @@ def save_curve_csv(directory, specimen_code, specimen_info, dfdata):
 
 
 def process_one_tensile(filepath, df_rsl_combined, strain_start, strain_end,
-                         directory, keep_curve):
+                         directory, keep_curve, output_subdir):
     specimen, thickness, width = find_matching_specimen(
         extract_datetime_string(filepath), filepath, df_rsl_combined)
     _, dfdata = read_log_file(filepath)
@@ -376,12 +373,12 @@ def process_one_tensile(filepath, df_rsl_combined, strain_start, strain_end,
         'Modulus of Elasticity - Chord': Et_chord, 'Modulus of Elasticity - Regression': Et_regr,
         'Chord Modulus Strain Start': strain_start, 'Chord Modulus Strain End': strain_end,
     }
-    curve_path = save_curve_csv(directory, specimen, specimen_info, dfdata) if keep_curve else None
+    curve_path = save_curve_csv(directory, specimen, specimen_info, dfdata, output_subdir) if keep_curve else None
     return specimen, thickness, width, uts, Et_chord, Et_regr, curve_path
 
 
 def process_one_flexural(filepath, df_rsl_combined, strain_start, strain_end,
-                          directory, keep_curve):
+                          directory, keep_curve, output_subdir):
     specimen, thickness, width = find_matching_specimen(
         extract_datetime_string(filepath), filepath, df_rsl_combined, allow_invalid=True)
     _, dfdata = read_log_file(filepath)
@@ -410,12 +407,12 @@ def process_one_flexural(filepath, df_rsl_combined, strain_start, strain_end,
         'Modulus of Elasticity - Chord': Et_chord, 'Modulus of Elasticity - Regression': Et_regr,
         'Chord Modulus Strain Start': strain_start, 'Chord Modulus Strain End': strain_end,
     }
-    curve_path = save_curve_csv(directory, specimen, specimen_info, dfnew) if keep_curve else None
+    curve_path = save_curve_csv(directory, specimen, specimen_info, dfnew, output_subdir) if keep_curve else None
     return specimen, thickness, width, ufs, Et_chord, Et_regr, curve_path
 
 
 def run_directory(directory, test_type, strain_start, strain_end, writer,
-                   dry_run, reprocess, max_attempts, keep_curve):
+                   dry_run, reprocess, max_attempts, keep_curve, output_subdir):
     """test_type is 'tensile' or 'flexural'. writer is a SpecimenWriter or
     None (dry-run)."""
     mat_code = "T" if test_type == "tensile" else "F"
@@ -441,10 +438,10 @@ def run_directory(directory, test_type, strain_start, strain_end, writer,
         try:
             if test_type == "tensile":
                 specimen, thickness, width, strength, Et_chord, Et_regr, curve_path = process_one_tensile(
-                    filepath, df_rsl_combined, strain_start, strain_end, directory, keep_curve)
+                    filepath, df_rsl_combined, strain_start, strain_end, directory, keep_curve, output_subdir)
             else:
                 specimen, thickness, width, strength, Et_chord, Et_regr, curve_path = process_one_flexural(
-                    filepath, df_rsl_combined, strain_start, strain_end, directory, keep_curve)
+                    filepath, df_rsl_combined, strain_start, strain_end, directory, keep_curve, output_subdir)
 
             parsed = parse_specimen_code(specimen)
             if any(parsed[k] is None for k in
@@ -502,14 +499,17 @@ def main():
                     help=f"Stop retrying a file that has failed this many times (default {MAX_ATTEMPTS_DEFAULT})")
     ap.add_argument("--no-curve", action="store_true",
                     help="Don't save per-specimen stress-strain curve CSVs")
+    ap.add_argument("--output-subdir", default="processed",
+                    help="Subfolder name (inside each test-type directory) for curve CSVs. "
+                         "Default 'processed', kept separate from any legacy "
+                         "'Processed Test Data' folder from the old manual workflow.")
     ap.add_argument("--tensile-strain-start", type=float, default=DEFAULT_TENSILE_STRAIN[0])
     ap.add_argument("--tensile-strain-end", type=float, default=DEFAULT_TENSILE_STRAIN[1])
     ap.add_argument("--flexural-strain-start", type=float, default=DEFAULT_FLEXURAL_STRAIN[0])
     ap.add_argument("--flexural-strain-end", type=float, default=DEFAULT_FLEXURAL_STRAIN[1])
-    ap.add_argument("--host", default="localhost")
-    ap.add_argument("--port", type=int, default=3306)
-    ap.add_argument("--user")
-    ap.add_argument("--database", default="material_testing")
+    ap.add_argument("--db-path", default="/home/engineering/material_testing/material_testing.db",
+                    help="Path to the SQLite database file "
+                         "(default /home/engineering/material_testing/material_testing.db)")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -518,27 +518,22 @@ def main():
 
     if not args.tensile_dir and not args.flexural_dir:
         ap.error("Provide at least one of --tensile-dir / --flexural-dir")
-    if not args.dry_run and not args.user:
-        ap.error("--user is required unless --dry-run")
 
     writer = None
     if not args.dry_run:
-        password = os.environ.get("MYSQL_PASSWORD") or getpass.getpass(
-            f"MySQL password for {args.user}@{args.host}: ")
-        writer = SpecimenWriter(host=args.host, port=args.port, user=args.user,
-                                 password=password, database=args.database)
+        writer = SpecimenWriter(args.db_path)
 
     try:
         if args.tensile_dir:
             run_directory(args.tensile_dir, "tensile",
                           args.tensile_strain_start, args.tensile_strain_end,
                           writer, args.dry_run, args.reprocess, args.max_attempts,
-                          keep_curve=not args.no_curve)
+                          keep_curve=not args.no_curve, output_subdir=args.output_subdir)
         if args.flexural_dir:
             run_directory(args.flexural_dir, "flexural",
                           args.flexural_strain_start, args.flexural_strain_end,
                           writer, args.dry_run, args.reprocess, args.max_attempts,
-                          keep_curve=not args.no_curve)
+                          keep_curve=not args.no_curve, output_subdir=args.output_subdir)
     finally:
         if writer is not None:
             writer.close()
