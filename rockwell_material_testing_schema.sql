@@ -45,6 +45,35 @@ CREATE TABLE parts (
 --     silently writing a 0 you have to notice later)
 --   - "Specimen Unique Check" (=COUNTIF(...))  -> UNIQUE constraint (insert
 --     fails outright on a duplicate code)
+--
+-- physical_test_type and orientation are stored as '' (empty string), never
+-- NULL, when not recorded -- confirmed 2026-12-22:
+--   - physical_test_type was only added to the code/tracking partway through
+--     RockWell's history; it's genuinely optional and no value should ever
+--     be assumed for older specimens that don't have it. '' means "not
+--     recorded," full stop -- there is no physical test this could default
+--     to, since not every part had the same physical tests run on it.
+--   - orientation is only meaningful for Flexural (material_test_type='F'),
+--     which can genuinely be either 'V' or 'H' -- a blank there is also left
+--     alone, since there's no safe default between the two. For Tensile
+--     (material_test_type='T'), orientation is always physically 'V' (a
+--     tensile specimen can't be tested in 'H'), so older Tensile rows that
+--     predate orientation being tracked are blank in storage too -- but
+--     since 'V' can be inferred with certainty for Tensile, every query that
+--     needs orientation for reporting should go through
+--     v_specimens_resolved's orientation_resolved column below instead of
+--     the raw column, rather than assuming blank Tensile rows are unknown.
+--     The raw orientation column is left blank rather than back-filled with
+--     'V' so it stays an honest record of what was actually entered at the
+--     time (and so specimen_code_check above keeps validating real
+--     historical codes, which never included a 'V' character for these
+--     rows, instead of silently failing or being disabled for them).
+--   Using '' instead of NULL for both matters mechanically too: SQLite CHECK
+--   constraints pass (don't fail) when the expression evaluates to NULL
+--   rather than false, so if either column were NULL, specimen_code_check
+--   would become NULL and the CHECK below would stop actually validating
+--   those rows at all. '' concatenates as "nothing," which keeps the check
+--   doing real work for every era of the data.
 -- ----------------------------------------------------------------------------
 CREATE TABLE specimens (
     specimen_id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -52,9 +81,9 @@ CREATE TABLE specimens (
     well_number         TEXT    NOT NULL,
     position_number     TEXT    NOT NULL,   -- 'P1'..'P6' etc.
     is_side             INTEGER,            -- 0/1/NULL; drives weighted-avg formulas below
-    physical_test_type  TEXT    NOT NULL,   -- 'P' Pull-off / 'I' Impact / 'T' (new) / future codes
+    physical_test_type  TEXT    NOT NULL DEFAULT '',  -- 'P' Pull-off / 'I' Impact / 'T' (tank) / '' not recorded
     material_test_type  TEXT    NOT NULL,   -- 'F' Flexural / 'T' Tensile
-    orientation         TEXT    NOT NULL,   -- 'V' / 'H'
+    orientation         TEXT    NOT NULL DEFAULT '',  -- 'V' / 'H' / '' not recorded (see note above)
     sample_number       INTEGER NOT NULL,   -- always 1 or 2
 
     specimen_code       TEXT    NOT NULL,   -- as entered (was "Raw Specimen Code")
@@ -230,6 +259,23 @@ JOIN (
     GROUP BY truck_number, well_number, position_number,
              physical_test_type, material_test_type, orientation
 ) fm ON s.specimen_id = fm.specimen_id;
+
+-- ----------------------------------------------------------------------------
+-- Same as `specimens`, but with orientation_resolved added: this fills in
+-- 'V' for Tensile specimens whose orientation was never recorded (Tensile is
+-- always physically 'V', so this is a safe inference, confirmed 2026-12-22),
+-- while leaving Flexural's blank orientation alone (both 'V' and 'H' are
+-- physically possible for Flexural, so there's no safe default). Use this
+-- view -- not the raw `specimens` table or `v_specimen_first_match` -- for
+-- any report or query that needs orientation to always be filled in.
+-- ----------------------------------------------------------------------------
+CREATE VIEW v_specimens_resolved AS
+SELECT *,
+    CASE
+        WHEN material_test_type = 'T' AND orientation = '' THEN 'V'
+        ELSE orientation
+    END AS orientation_resolved
+FROM specimens;
 
 -- ============================================================================
 -- Example queries replacing the old wide lookup columns

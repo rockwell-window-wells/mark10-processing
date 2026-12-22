@@ -69,6 +69,17 @@ def to_int(v):
         return None
 
 
+def to_optional_str(v):
+    """For physical_test_type/orientation: '' means "not recorded," confirmed
+    2026-12-22 to be a legitimate, permanent value for older specimens --
+    never guess a value for these two fields. Returns '' for blank/None
+    rather than None, so expected_code() below can treat it as contributing
+    nothing to the code instead of failing the row outright."""
+    if v is None:
+        return ""
+    return str(v).strip()
+
+
 def to_bool(v):
     if isinstance(v, bool):
         return v
@@ -96,9 +107,9 @@ def read_raw_data(ws):
             "well_number": row[3].value,
             "position_number": row[4].value,
             "is_side": to_bool(row[5].value),
-            "physical_test_type": row[6].value,
+            "physical_test_type": to_optional_str(row[6].value),
             "material_test_type": row[7].value,
-            "orientation": row[8].value,
+            "orientation": to_optional_str(row[8].value),
             "sample_number": to_int(row[9].value),
             "thickness_mm": to_decimal(row[13].value),
             "width_mm": to_decimal(row[14].value),
@@ -112,17 +123,30 @@ def read_raw_data(ws):
 
 
 def expected_code(rec):
+    """physical_test_type and orientation are allowed to be '' (not
+    recorded) -- confirmed 2026-12-22 this is a real, permanent state for
+    older specimens, not missing data to flag. They contribute nothing to
+    the concatenation when blank, matching how those older codes were
+    actually built. The other five components are always required --
+    a blank there is a genuine problem, not an optional field."""
+    required = [
+        rec["truck_number"],
+        rec["well_number"],
+        rec["position_number"],
+        rec["material_test_type"],
+        rec["sample_number"],
+    ]
+    if any(p is None or str(p).strip() == "" for p in required):
+        return None
     parts = [
         rec["truck_number"],
         rec["well_number"],
         rec["position_number"],
-        rec["physical_test_type"],
+        rec["physical_test_type"],   # '' contributes nothing, by design
         rec["material_test_type"],
-        rec["orientation"],
+        rec["orientation"],          # '' contributes nothing, by design
         rec["sample_number"],
     ]
-    if any(p is None or str(p).strip() == "" for p in parts):
-        return None
     return "".join(str(p).strip() for p in parts)
 
 

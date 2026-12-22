@@ -462,7 +462,7 @@ def run_directory(directory, test_type, strain_start, strain_end, writer,
                 writer.upsert_specimen(
                     truck_number=parsed["Truck Number"], well_number=parsed["Well Number"],
                     position_number=parsed["Position Number"], is_side=None,
-                    physical_test_type=parsed["Physical Test Type"] or "?",
+                    physical_test_type=parsed["Physical Test Type"] or "",
                     material_test_type=parsed["Material Test Type"],
                     orientation=parsed["Orientation"],
                     sample_number=int(parsed["Sample Number"]),
