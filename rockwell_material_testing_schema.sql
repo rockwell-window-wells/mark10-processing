@@ -131,6 +131,69 @@ CREATE TABLE shuttle_impact_tests (
 );
 
 -- ----------------------------------------------------------------------------
+-- TANK TESTS: this is the "T" physical_test_type -- a whole-assembly pressure/
+-- deflection test, not a single-part test like the three above. Unlike those,
+-- a tank test involves a *variable* number of parts (you said "usually two,
+-- in different positions," but not fixed), so it needs its own structure
+-- rather than two truck_number/well_number columns on one row:
+--
+--   tank_tests          -- one row per test event (when it happened, notes)
+--   tank_test_parts     -- which parts (Truck+Well) were in that test
+--   tank_test_deflections -- one row per measured point: a free-text location
+--                           ("left wall, 18 in from top"), the hydrostatic
+--                           pressure at that point (varies by position, not
+--                           a single test-wide value), and before/after
+--                           deflection readings (the displacement is derived
+--                           automatically, same pattern as specimen_code_check
+--                           above -- no risk of it drifting out of sync with
+--                           the two readings it's computed from).
+--
+-- A deflection point's (tank_test_id, truck_number, well_number) must be one
+-- of the parts actually listed in tank_test_parts for that same test -- the
+-- foreign key below points at tank_test_parts, not parts, specifically to
+-- enforce that (you can't log a deflection point against a part that wasn't
+-- part of the test).
+--
+-- specimen_id is nullable and optional: fill it in only for the deflection
+-- points you've tied back to a specific material specimen (e.g. for the FEA
+-- deflection-surrogate correlation work) -- most rows can leave it NULL.
+-- Nothing here assumes you've built the data-entry side yet; the tables
+-- exist and are ready whenever you are.
+-- ----------------------------------------------------------------------------
+CREATE TABLE tank_tests (
+    tank_test_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    test_date       TEXT,
+    notes           TEXT
+);
+
+CREATE TABLE tank_test_parts (
+    tank_test_id    INTEGER NOT NULL,
+    truck_number    TEXT NOT NULL,
+    well_number     TEXT NOT NULL,
+    PRIMARY KEY (tank_test_id, truck_number, well_number),
+    FOREIGN KEY (tank_test_id) REFERENCES tank_tests (tank_test_id),
+    FOREIGN KEY (truck_number, well_number) REFERENCES parts (truck_number, well_number)
+);
+
+CREATE TABLE tank_test_deflections (
+    deflection_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    tank_test_id          INTEGER NOT NULL,
+    truck_number          TEXT NOT NULL,       -- which of the test's parts this point is on
+    well_number           TEXT NOT NULL,
+    location_description  TEXT,                -- e.g. "left wall, 18 in from top"
+    pressure_psi          REAL,                -- varies per point (hydrostatic head)
+    deflection_before_in  REAL,
+    deflection_after_in   REAL,
+    displacement_in       REAL GENERATED ALWAYS AS (
+        deflection_after_in - deflection_before_in
+    ) STORED,
+    specimen_id           INTEGER,             -- optional link to a specific specimen
+    FOREIGN KEY (tank_test_id, truck_number, well_number)
+        REFERENCES tank_test_parts (tank_test_id, truck_number, well_number),
+    FOREIGN KEY (specimen_id) REFERENCES specimens (specimen_id)
+);
+
+-- ----------------------------------------------------------------------------
 -- Tracks which Mark 10 .log.csv files have been ingested by the automated
 -- pipeline. Replaces processing_registry.csv. attempt_count lets the ingester
 -- give up on a permanently-broken file after a few tries instead of retrying

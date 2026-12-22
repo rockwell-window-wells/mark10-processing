@@ -157,6 +157,49 @@ class SpecimenWriter:
         self.conn.commit()
         return self.cur.lastrowid
 
+    # ---- tank tests (physical_test_type 'T') ----
+
+    def insert_tank_test(self, *, test_date=None, notes=None):
+        """Creates the header row for one tank test event. Returns its
+        tank_test_id -- pass that into insert_tank_test_part() and
+        insert_tank_test_deflection() below."""
+        self.cur.execute(
+            "INSERT INTO tank_tests (test_date, notes) VALUES (?, ?)",
+            (test_date, notes),
+        )
+        self.conn.commit()
+        return self.cur.lastrowid
+
+    def insert_tank_test_part(self, tank_test_id, truck_number, well_number):
+        """Registers one of the (variable-number) parts involved in a tank
+        test. Call once per part before logging any deflection points on it --
+        a deflection point can only reference a part that's been added here."""
+        self.cur.execute(
+            """INSERT INTO tank_test_parts (tank_test_id, truck_number, well_number)
+               VALUES (?, ?, ?)""",
+            (tank_test_id, truck_number, well_number),
+        )
+        self.conn.commit()
+
+    def insert_tank_test_deflection(self, *, tank_test_id, truck_number, well_number,
+                                     location_description=None, pressure_psi=None,
+                                     deflection_before_in=None, deflection_after_in=None,
+                                     specimen_id=None):
+        """One measured point. truck_number/well_number must already be
+        registered for this tank_test_id via insert_tank_test_part().
+        displacement_in is computed by the database from the before/after
+        readings -- don't pass it in."""
+        self.cur.execute(
+            """INSERT INTO tank_test_deflections
+                 (tank_test_id, truck_number, well_number, location_description,
+                  pressure_psi, deflection_before_in, deflection_after_in, specimen_id)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (tank_test_id, truck_number, well_number, location_description,
+             pressure_psi, deflection_before_in, deflection_after_in, specimen_id),
+        )
+        self.conn.commit()
+        return self.cur.lastrowid
+
     # ---- processed_log_files registry (replaces processing_registry.csv) ----
 
     def log_file_status(self, source_file):
