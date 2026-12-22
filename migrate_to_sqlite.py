@@ -62,6 +62,7 @@ from decimal import Decimal, InvalidOperation
 import openpyxl
 
 from specimen_code import parse_specimen_code, build_specimen_code, properties_equal
+import config
 
 RAW_DATA_SHEET = "Raw Data"
 ASSOC_SHEETS = {
@@ -557,9 +558,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="Validate and summarize only; do not touch the SQLite file")
     ap.add_argument("--report-csv", help="Write problem rows to this CSV path")
-    ap.add_argument("--db-path", default="/home/engineering/material_testing_data/material_testing.db",
+    ap.add_argument("--db-path", default=config.get_db_path(),
                     help="Path to the SQLite database file "
-                         "(default /home/engineering/material_testing_data/material_testing.db)")
+                         "(default: database.path in config.yaml)")
     args = ap.parse_args()
 
     print(f"Reading {args.xlsx} ...")

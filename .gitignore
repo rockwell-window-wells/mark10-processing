@@ -13,3 +13,4 @@ build/process_data/Analysis-00.toc
 *.png
 probe_templates.npz
 70_series_design_matrix.xlsx
+material_testing_config.yaml

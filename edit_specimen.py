@@ -28,6 +28,7 @@ import sqlite3
 import sys
 
 from specimen_code import build_specimen_code
+import config
 
 IDENTITY_FIELDS = [
     "truck_number", "well_number", "position_number", "physical_test_type",
@@ -184,9 +185,9 @@ def apply_changes(conn, specimen_id, pending):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--code", required=True, help="Specimen code to look up and correct")
-    ap.add_argument("--db-path", default="/home/engineering/material_testing_data/material_testing.db",
+    ap.add_argument("--db-path", default=config.get_db_path(),
                     help="Path to the SQLite database file "
-                         "(default /home/engineering/material_testing_data/material_testing.db)")
+                         "(default: database.path in config.yaml)")
     args = ap.parse_args()
 
     conn = sqlite3.connect(args.db_path)
