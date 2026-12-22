@@ -334,12 +334,46 @@ def classify_mismatch(rec):
     return "code_differs_same_length"        # e.g. a transposed/substituted character
 
 
-def properties_key(rec):
-    """The measured material properties for a specimen -- used to tell
-    whether two rows sharing the same (duplicate) specimen_code are the same
-    test entered twice, or two genuinely different specimens that happened
-    to get coded identically."""
-    return (rec["thickness_mm"], rec["width_mm"], rec["strength_mpa"], rec["modulus_mpa"])
+def properties_equal(a, b, rel_tol=1e-4):
+    """True if two records are 'the same test' for duplicate-resolution
+    purposes. Thickness/width are direct measurements and must match
+    exactly. Strength/modulus are computed (derived from thickness/width via
+    the stress-strain math) and are allowed a small relative tolerance --
+    confirmed 2026-12-22, after finding real rows (e.g. T114W6P4PFH1, rows
+    1578/1580) with identical thickness/width but strength/modulus differing
+    only in the last few decimal digits (45.66279228 vs 45.66279) -- the
+    signature of the same test recomputed or re-exported with different
+    floating-point rounding, not a genuinely different specimen."""
+    if a["thickness_mm"] != b["thickness_mm"] or a["width_mm"] != b["width_mm"]:
+        return False
+    for field in ("strength_mpa", "modulus_mpa"):
+        av, bv = a[field], b[field]
+        if av is None or bv is None:
+            if av != bv:
+                return False
+            continue
+        av, bv = float(av), float(bv)
+        if av == bv:
+            continue
+        denom = max(abs(av), abs(bv))
+        if denom == 0 or abs(av - bv) / denom > rel_tol:
+            return False
+    return True
+
+
+def cluster_by_properties(recs, rel_tol=1e-4):
+    """Greedy clustering of recs into 'same test' groups via properties_equal
+    (compared against each cluster's first/founding member -- fine for the
+    small groups (2-4 rows) duplicate codes produce here)."""
+    clusters = []
+    for r in recs:
+        for cluster in clusters:
+            if properties_equal(cluster[0], r, rel_tol):
+                cluster.append(r)
+                break
+        else:
+            clusters.append([r])
+    return clusters
 
 
 def resolve_duplicate_group(recs, taken):
@@ -368,13 +402,11 @@ def resolve_duplicate_group(recs, taken):
     into 'good'; unresolved rows are reported the same as before (unchanged,
     for you to look at by hand); log_entries describe what automatic action
     was taken, for the report's audit trail."""
-    clusters = {}
-    for r in recs:
-        clusters.setdefault(properties_key(r), []).append(r)
+    clusters = cluster_by_properties(recs)
 
     reps = []
     log_entries = []
-    for group in clusters.values():
+    for group in clusters:
         reps.append(group[0])
         for extra in group[1:]:
             log_entries.append(("duplicate_deduplicated_exact", extra))
