@@ -61,7 +61,7 @@ from decimal import Decimal, InvalidOperation
 
 import openpyxl
 
-from specimen_code import parse_specimen_code, build_specimen_code
+from specimen_code import parse_specimen_code, build_specimen_code, properties_equal
 
 RAW_DATA_SHEET = "Raw Data"
 ASSOC_SHEETS = {
@@ -326,33 +326,6 @@ def classify_mismatch(rec):
     if len(code) < len(exp):
         return "code_shorter_than_expected"  # e.g. a component letter dropped from the code
     return "code_differs_same_length"        # e.g. a transposed/substituted character
-
-
-def properties_equal(a, b, rel_tol=1e-4):
-    """True if two records are 'the same test' for duplicate-resolution
-    purposes. Thickness/width are direct measurements and must match
-    exactly. Strength/modulus are computed (derived from thickness/width via
-    the stress-strain math) and are allowed a small relative tolerance --
-    confirmed 2026-12-22, after finding real rows (e.g. T114W6P4PFH1, rows
-    1578/1580) with identical thickness/width but strength/modulus differing
-    only in the last few decimal digits (45.66279228 vs 45.66279) -- the
-    signature of the same test recomputed or re-exported with different
-    floating-point rounding, not a genuinely different specimen."""
-    if a["thickness_mm"] != b["thickness_mm"] or a["width_mm"] != b["width_mm"]:
-        return False
-    for field in ("strength_mpa", "modulus_mpa"):
-        av, bv = a[field], b[field]
-        if av is None or bv is None:
-            if av != bv:
-                return False
-            continue
-        av, bv = float(av), float(bv)
-        if av == bv:
-            continue
-        denom = max(abs(av), abs(bv))
-        if denom == 0 or abs(av - bv) / denom > rel_tol:
-            return False
-    return True
 
 
 def cluster_by_properties(recs, rel_tol=1e-4):

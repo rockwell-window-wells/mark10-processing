@@ -94,3 +94,48 @@ def build_specimen_code(truck_number, well_number, position_number,
     parts = [truck_number, well_number, position_number, physical_test_type,
              material_test_type, orientation, sample_component]
     return "".join(str(p).strip() if p is not None else "" for p in parts)
+
+
+def properties_equal(a, b, rel_tol=1e-4, tolerance_fields=("strength_mpa", "modulus_mpa")):
+    """True if two specimen records -- each a dict/row with at least
+    thickness_mm, width_mm, and whatever's in tolerance_fields -- are 'the
+    same test' for duplicate-resolution purposes. Thickness/width are direct
+    measurements and must match exactly. The fields in tolerance_fields are
+    computed (derived from thickness/width via the stress-strain math) and
+    are allowed a small relative tolerance -- confirmed 2026-12-22, after
+    finding real rows (e.g. T114W6P4PFH1) with identical thickness/width but
+    strength/modulus differing only in the last few decimal digits
+    (45.66279228 vs 45.66279) -- the signature of the same test recomputed
+    or re-exported with different floating-point rounding, not a genuinely
+    different specimen.
+
+    tolerance_fields defaults to strength AND modulus, which is right for
+    migrate_to_sqlite.py: the historical load computed every row under one
+    fixed chord-modulus strain window, so a modulus difference there really
+    does mean a different specimen. ingest_mark10_data.py passes
+    tolerance_fields=("strength_mpa",) instead -- confirmed 2026-12-22,
+    after --reprocess with a deliberately different --tensile-strain-start/
+    --tensile-strain-end produced a 29% modulus difference on a genuine
+    re-run of the SAME specimen (modulus is strain-window-dependent by
+    design; strength/thickness/width are not), which this function would
+    otherwise have flagged as a different specimen and wrongly
+    auto-renumbered.
+
+    Shared by migrate_to_sqlite.py and ingest_mark10_data.py -- kept here,
+    rather than duplicated, so the two can never disagree on what counts as
+    'the same specimen' for the fields they DO both check."""
+    if a["thickness_mm"] != b["thickness_mm"] or a["width_mm"] != b["width_mm"]:
+        return False
+    for field in tolerance_fields:
+        av, bv = a[field], b[field]
+        if av is None or bv is None:
+            if av != bv:
+                return False
+            continue
+        av, bv = float(av), float(bv)
+        if av == bv:
+            continue
+        denom = max(abs(av), abs(bv))
+        if denom == 0 or abs(av - bv) / denom > rel_tol:
+            return False
+    return True

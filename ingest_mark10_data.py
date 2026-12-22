@@ -56,7 +56,7 @@ from scipy.signal import savgol_filter
 from sklearn.linear_model import LinearRegression
 
 from specimen_writer import SpecimenWriter
-from specimen_code import parse_specimen_code
+from specimen_code import parse_specimen_code, build_specimen_code, properties_equal
 
 logger = logging.getLogger("ingest_mark10_data")
 
@@ -334,8 +334,17 @@ def save_curve_csv(directory, specimen_code, specimen_info, dfdata, output_subdi
     return path
 
 
-def process_one_tensile(filepath, df_rsl_combined, strain_start, strain_end,
-                         directory, keep_curve, output_subdir):
+def process_one_tensile(filepath, df_rsl_combined, strain_start, strain_end):
+    """Returns (specimen, thickness, width, uts, Et_chord, Et_regr,
+    specimen_info, curve_df) -- does NOT write the curve CSV itself. That's
+    deliberate: the specimen code returned here can still turn out to
+    collide with an existing/different specimen (see run_directory()'s
+    duplicate-code handling), in which case the code actually used in the
+    database -- and therefore in the curve CSV's filename -- may be
+    different from what's computed here. Writing the file only after that
+    resolution avoids a race where two colliding files both compute the same
+    filename and the second one's write clobbers the first's content before
+    the collision is even detected."""
     specimen, thickness, width = find_matching_specimen(
         extract_datetime_string(filepath), filepath, df_rsl_combined)
     _, dfdata = read_log_file(filepath)
@@ -357,12 +366,12 @@ def process_one_tensile(filepath, df_rsl_combined, strain_start, strain_end,
         'Modulus of Elasticity - Chord': Et_chord, 'Modulus of Elasticity - Regression': Et_regr,
         'Chord Modulus Strain Start': strain_start, 'Chord Modulus Strain End': strain_end,
     }
-    curve_path = save_curve_csv(directory, specimen, specimen_info, dfdata, output_subdir, "tensile") if keep_curve else None
-    return specimen, thickness, width, uts, Et_chord, Et_regr, curve_path
+    return specimen, thickness, width, uts, Et_chord, Et_regr, specimen_info, dfdata
 
 
-def process_one_flexural(filepath, df_rsl_combined, strain_start, strain_end,
-                          directory, keep_curve, output_subdir):
+def process_one_flexural(filepath, df_rsl_combined, strain_start, strain_end):
+    """See process_one_tensile()'s docstring -- same reasoning for not
+    writing the curve CSV here."""
     specimen, thickness, width = find_matching_specimen(
         extract_datetime_string(filepath), filepath, df_rsl_combined, allow_invalid=True)
     _, dfdata = read_log_file(filepath)
@@ -391,24 +400,47 @@ def process_one_flexural(filepath, df_rsl_combined, strain_start, strain_end,
         'Modulus of Elasticity - Chord': Et_chord, 'Modulus of Elasticity - Regression': Et_regr,
         'Chord Modulus Strain Start': strain_start, 'Chord Modulus Strain End': strain_end,
     }
-    curve_path = save_curve_csv(directory, specimen, specimen_info, dfnew, output_subdir, "flexural") if keep_curve else None
-    return specimen, thickness, width, ufs, Et_chord, Et_regr, curve_path
+    return specimen, thickness, width, ufs, Et_chord, Et_regr, specimen_info, dfnew
 
 
 def run_directory(directory, test_type, strain_start, strain_end, writer,
                    dry_run, reprocess, max_attempts, keep_curve, output_subdir):
-    """test_type is 'tensile' or 'flexural'. writer is a SpecimenWriter or
-    None (dry-run)."""
+    """test_type is 'tensile' or 'flexural'. writer is always a SpecimenWriter
+    -- in --dry-run it's opened read-only (see SpecimenWriter(read_only=...)
+    in main()), so lookups (already-done status, existing-specimen checks for
+    duplicate-code detection below) work identically in both modes and every
+    write call is still explicitly gated on `dry_run`.
+
+    Duplicate-code handling: a specimen_code computed from a live file can
+    collide with either (a) another file processed earlier in this same run,
+    or (b) a specimen already sitting in the database (e.g. from the
+    historical Excel migration, or a previous ingestion run). If the
+    colliding record's measured properties match (within
+    specimen_code.properties_equal()'s tolerance), it's the same test
+    recomputed -- upsert as usual. If they genuinely differ, it's a
+    different physical specimen that happens to share a code: auto-renumber
+    onto the sibling sample slot (1<->2) if that's free, the same rule
+    migrate_to_sqlite.py uses for the historical load, or quarantine it
+    (specimen_quarantine table) rather than silently overwriting the
+    existing row if the sibling slot is already taken too."""
     mat_code = "T" if test_type == "tensile" else "F"
     df = list_log_rsl_files(directory)
     df_rsl_combined = combine_rsl_files(df)
     log_filepaths = df[df["Data"]]["Filepath"].tolist()
 
-    n_ok, n_skip, n_fail = 0, 0, 0
+    seen_this_run = {}   # specimen_code -> {thickness_mm, width_mm, strength_mpa, modulus_mpa}
+    taken_cache = {}      # identity tuple -> set of sample numbers already spoken for
+
+    def taken_for(identity):
+        if identity not in taken_cache:
+            taken_cache[identity] = writer.fetch_taken_sample_numbers(*identity)
+        return taken_cache[identity]
+
+    n_ok, n_skip, n_fail, n_quarantine = 0, 0, 0, 0
     for filepath in log_filepaths:
         source_basename = os.path.basename(filepath)
 
-        if not reprocess and writer is not None:
+        if not reprocess:
             status = writer.log_file_status(source_basename)
             if status is not None:
                 prev_status, attempts = status
@@ -421,11 +453,11 @@ def run_directory(directory, test_type, strain_start, strain_end, writer,
 
         try:
             if test_type == "tensile":
-                specimen, thickness, width, strength, Et_chord, Et_regr, curve_path = process_one_tensile(
-                    filepath, df_rsl_combined, strain_start, strain_end, directory, keep_curve, output_subdir)
+                specimen, thickness, width, strength, Et_chord, Et_regr, specimen_info, curve_df = process_one_tensile(
+                    filepath, df_rsl_combined, strain_start, strain_end)
             else:
-                specimen, thickness, width, strength, Et_chord, Et_regr, curve_path = process_one_flexural(
-                    filepath, df_rsl_combined, strain_start, strain_end, directory, keep_curve, output_subdir)
+                specimen, thickness, width, strength, Et_chord, Et_regr, specimen_info, curve_df = process_one_flexural(
+                    filepath, df_rsl_combined, strain_start, strain_end)
 
             parsed = parse_specimen_code(specimen)
             if any(parsed[k] is None for k in
@@ -441,15 +473,102 @@ def run_directory(directory, test_type, strain_start, strain_end, writer,
             logger.info(f"{source_basename} -> {specimen}  strength={strength:.2f} MPa  "
                         f"Et_chord={Et_chord:.1f}  Et_regr={Et_regr:.1f}")
 
-            if not dry_run and writer is not None:
+            physical_test_type = parsed["Physical Test Type"] or ""
+            orientation = parsed["Orientation"]
+            sample_number = int(parsed["Sample Number"])
+            new_vals = {"thickness_mm": thickness, "width_mm": width,
+                        "strength_mpa": strength, "modulus_mpa": Et_chord}
+            identity = (parsed["Truck Number"], parsed["Well Number"], parsed["Position Number"],
+                        physical_test_type, parsed["Material Test Type"], orientation)
+
+            existing = seen_this_run.get(specimen)
+            if existing is None:
+                existing = writer.fetch_specimen_by_code(specimen)
+
+            # modulus_mpa is deliberately excluded here: it's chord-modulus
+            # strain-window-dependent, so --reprocess with a different
+            # --tensile-strain-start/--end (or --flexural- equivalent)
+            # legitimately changes it a lot for the SAME physical specimen --
+            # see properties_equal()'s docstring. thickness/width/strength
+            # don't depend on the strain window and are still exact/tight.
+            if existing is not None and not properties_equal(
+                    existing, new_vals, tolerance_fields=("strength_mpa",)):
+                taken = taken_for(identity)
+                taken.add(sample_number)
+                other_sample = 2 if sample_number == 1 else 1
+                if other_sample not in taken:
+                    renumbered_code = build_specimen_code(
+                        truck_number=parsed["Truck Number"], well_number=parsed["Well Number"],
+                        position_number=parsed["Position Number"],
+                        physical_test_type=physical_test_type,
+                        material_test_type=parsed["Material Test Type"],
+                        orientation=orientation, sample_number=other_sample)
+                    logger.warning(
+                        f"{source_basename}: specimen code '{specimen}' already belongs to a "
+                        f"different specimen (existing: thickness={existing['thickness_mm']} "
+                        f"width={existing['width_mm']} strength={existing['strength_mpa']} "
+                        f"modulus={existing['modulus_mpa']}; this file: thickness={thickness} "
+                        f"width={width} strength={strength:.2f} modulus={Et_chord:.1f}) -- "
+                        f"auto-renumbering this one to sample {other_sample} as '{renumbered_code}'")
+                    specimen = renumbered_code
+                    sample_number = other_sample
+                    taken.add(other_sample)
+                else:
+                    logger.warning(
+                        f"{source_basename}: specimen code '{specimen}' collides with an "
+                        f"existing, genuinely different specimen, and the sibling sample "
+                        f"number is already taken too -- quarantining instead of overwriting")
+                    if not dry_run:
+                        writer.insert_quarantine(
+                            source_file=source_basename, issue="duplicate_code",
+                            likely_cause="three_or_more_distinct_specimens_same_code",
+                            raw_specimen_code=specimen,
+                            truck_number=parsed["Truck Number"], well_number=parsed["Well Number"],
+                            position_number=parsed["Position Number"],
+                            physical_test_type=physical_test_type,
+                            material_test_type=parsed["Material Test Type"],
+                            orientation=orientation, sample_number=sample_number,
+                            thickness_mm=thickness, width_mm=width,
+                            strength_mpa=strength, modulus_mpa=Et_chord,
+                        )
+                        # Mark it in processed_log_files too (as an 'error',
+                        # reusing the existing retry-limit machinery above)
+                        # -- otherwise, with nothing recorded here, every
+                        # future cron run would re-process this same file
+                        # and insert another quarantine row for it, growing
+                        # without bound. This still retries up to
+                        # max_attempts (in case the collision resolves
+                        # itself, e.g. the conflicting specimen gets
+                        # corrected or removed), then stops.
+                        writer.mark_log_file_error(
+                            source_basename, test_type,
+                            f"quarantined: specimen code '{specimen}' collides with an "
+                            f"existing specimen and the sibling sample slot is also taken")
+                    n_quarantine += 1
+                    continue
+
+            seen_this_run[specimen] = new_vals
+            taken_for(identity).add(sample_number)
+
+            curve_path = None
+            if keep_curve and not dry_run:
+                # Written here, after any collision resolution above, using
+                # the FINAL specimen code (possibly renumbered) -- not
+                # inside process_one_tensile/process_one_flexural -- so a
+                # colliding file's curve data can never land under the
+                # wrong filename or overwrite another specimen's curve CSV.
+                specimen_info['Specimen Code'] = specimen
+                curve_path = save_curve_csv(directory, specimen, specimen_info, curve_df, output_subdir, test_type)
+
+            if not dry_run:
                 writer.ensure_part(truck_number=parsed["Truck Number"], well_number=parsed["Well Number"])
                 writer.upsert_specimen(
                     truck_number=parsed["Truck Number"], well_number=parsed["Well Number"],
                     position_number=parsed["Position Number"], is_side=None,
-                    physical_test_type=parsed["Physical Test Type"] or "",
+                    physical_test_type=physical_test_type,
                     material_test_type=parsed["Material Test Type"],
-                    orientation=parsed["Orientation"],
-                    sample_number=int(parsed["Sample Number"]),
+                    orientation=orientation,
+                    sample_number=sample_number,
                     specimen_code=specimen,
                     thickness_mm=thickness, width_mm=width,
                     strength_mpa=strength, modulus_mpa=Et_chord,
@@ -462,13 +581,13 @@ def run_directory(directory, test_type, strain_start, strain_end, writer,
 
         except Exception as e:
             logger.error(f"{source_basename}: {e}")
-            if not dry_run and writer is not None:
+            if not dry_run:
                 writer.mark_log_file_error(source_basename, test_type, e)
             n_fail += 1
 
     logger.info(f"{test_type}: {n_ok} processed, {n_skip} already done, {n_fail} failed, "
-                f"out of {len(log_filepaths)} .log files in {directory}")
-    return n_ok, n_skip, n_fail
+                f"{n_quarantine} quarantined, out of {len(log_filepaths)} .log files in {directory}")
+    return n_ok, n_skip, n_fail, n_quarantine
 
 
 def main():
@@ -480,7 +599,11 @@ def main():
     ap.add_argument("--flexural-dir", default="/home/engineering/mark10_incoming/flexural",
                     help="Folder containing flexural .log.csv/.rsl.csv files "
                          "(default /home/engineering/mark10_incoming/flexural)")
-    ap.add_argument("--dry-run", action="store_true", help="Parse and compute only; no DB writes")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Parse and compute only. Opens the database read-only (so already-done "
+                         "status and duplicate-code checks against existing data are still "
+                         "accurate) but makes no writes of any kind -- no DB changes, no curve "
+                         "CSVs written to disk.")
     ap.add_argument("--reprocess", action="store_true",
                     help="Recompute files even if already marked success (upserts, does not duplicate)")
     ap.add_argument("--max-attempts", type=int, default=MAX_ATTEMPTS_DEFAULT,
@@ -519,9 +642,11 @@ def main():
     if args.skip_tensile and args.skip_flexural:
         ap.error("--skip-tensile and --skip-flexural together leave nothing to process")
 
-    writer = None
-    if not args.dry_run:
-        writer = SpecimenWriter(args.db_path)
+    # Always open a connection -- read-only in --dry-run (see
+    # SpecimenWriter.__init__), so lookups (already-done status,
+    # duplicate-code collision checks against existing data) are accurate in
+    # both modes, while every actual write stays gated on args.dry_run below.
+    writer = SpecimenWriter(args.db_path, read_only=args.dry_run)
 
     try:
         if not args.skip_tensile:
@@ -535,8 +660,7 @@ def main():
                           writer, args.dry_run, args.reprocess, args.max_attempts,
                           keep_curve=not args.no_curve, output_subdir=args.output_subdir)
     finally:
-        if writer is not None:
-            writer.close()
+        writer.close()
 
 
 if __name__ == "__main__":

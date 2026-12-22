@@ -52,8 +52,21 @@ def _to_sqlite_bool(v):
 
 
 class SpecimenWriter:
-    def __init__(self, db_path):
-        self.conn = sqlite3.connect(db_path)
+    def __init__(self, db_path, read_only=False):
+        """read_only=True opens the database via a SQLite read-only URI
+        connection (mode=ro) rather than a normal read-write one -- used by
+        ingest_mark10_data.py's --dry-run so it can still look up existing
+        specimens (to preview duplicate-code collisions and already-done
+        status accurately) while being structurally unable to write,
+        regardless of what calling code does. Any write call
+        (upsert_specimen, insert_quarantine, mark_log_file_*, etc.) on a
+        read_only connection raises sqlite3.OperationalError, so callers
+        must still gate write calls on their own dry_run flag -- this is a
+        second line of defense, not a substitute for that."""
+        if read_only:
+            self.conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        else:
+            self.conn = sqlite3.connect(db_path)
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.cur = self.conn.cursor()
 
@@ -138,6 +151,72 @@ class SpecimenWriter:
                   chord_strain_end = excluded.chord_strain_end,
                   curve_file_path = excluded.curve_file_path""",
             tuple(values[f] for f in _SPECIMEN_FIELDS),
+        )
+        self.conn.commit()
+        return self.cur.lastrowid
+
+    def fetch_specimen_by_code(self, specimen_code):
+        """Returns a dict of the existing row's thickness_mm/width_mm/
+        strength_mpa/modulus_mpa/sample_number (enough for
+        specimen_code.properties_equal()), or None if no specimen with this
+        code exists yet. Used by the live ingester to detect when an
+        incoming file's computed code collides with something already in the
+        database, before deciding whether to upsert, auto-renumber, or
+        quarantine."""
+        self.cur.execute(
+            """SELECT thickness_mm, width_mm, strength_mpa, modulus_mpa, sample_number
+                 FROM specimens WHERE specimen_code = ?""",
+            (specimen_code,),
+        )
+        row = self.cur.fetchone()
+        if row is None:
+            return None
+        return {
+            "thickness_mm": row[0], "width_mm": row[1],
+            "strength_mpa": row[2], "modulus_mpa": row[3],
+            "sample_number": row[4],
+        }
+
+    def fetch_taken_sample_numbers(self, truck_number, well_number, position_number,
+                                    physical_test_type, material_test_type, orientation):
+        """Returns the set of sample_number values already present in the
+        database for this specimen identity (Truck+Well+Position+
+        PhysicalTestType+MaterialTestType+Orientation, excluding Sample
+        Number) -- mirrors migrate_to_sqlite.py's specimen_identity_key().
+        Used to decide whether an auto-renumber (1<->2) is safe, i.e. the
+        sibling slot is actually free."""
+        self.cur.execute(
+            """SELECT sample_number FROM specimens
+                 WHERE truck_number = ? AND well_number = ? AND position_number = ?
+                   AND physical_test_type = ? AND material_test_type = ? AND orientation = ?""",
+            (truck_number, well_number, position_number,
+             physical_test_type, material_test_type, orientation),
+        )
+        return {row[0] for row in self.cur.fetchall()}
+
+    def insert_quarantine(self, *, source_file, issue, likely_cause, raw_specimen_code,
+                           truck_number, well_number, position_number, physical_test_type,
+                           material_test_type, orientation, sample_number,
+                           thickness_mm=None, width_mm=None, strength_mpa=None, modulus_mpa=None):
+        """Records a specimen the live ingester couldn't safely write --
+        same table and shape migrate_to_sqlite.py uses for the historical
+        load's unresolved rows, but keyed by source_file (a Mark 10
+        .log.csv filename) rather than a spreadsheet row number. Appends
+        rather than replaces: unlike migrate_to_sqlite.py's one-shot
+        DELETE-and-rebuild, live ingestion runs repeatedly over time, so
+        each run's quarantined specimens accumulate here for review rather
+        than being wiped by the next run."""
+        self.cur.execute(
+            """INSERT INTO specimen_quarantine
+                 (source_file, issue, likely_cause, raw_specimen_code,
+                  truck_number, well_number, position_number, physical_test_type,
+                  material_test_type, orientation, sample_number,
+                  thickness_mm, width_mm, strength_mpa, modulus_mpa)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (source_file, issue, likely_cause, raw_specimen_code,
+             truck_number, well_number, position_number, physical_test_type,
+             material_test_type, orientation, sample_number,
+             thickness_mm, width_mm, strength_mpa, modulus_mpa),
         )
         self.conn.commit()
         return self.cur.lastrowid

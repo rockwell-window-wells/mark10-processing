@@ -149,7 +149,8 @@ CREATE INDEX idx_lookup ON specimens (
 -- ----------------------------------------------------------------------------
 CREATE TABLE specimen_quarantine (
     quarantine_id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    source_row          INTEGER,                  -- original "Raw Data" sheet row number, for traceability
+    source_row          INTEGER,                  -- original "Raw Data" sheet row number (migrate_to_sqlite.py only), for traceability
+    source_file         TEXT,                     -- Mark 10 .log.csv filename (ingest_mark10_data.py only), for traceability
     issue                TEXT    NOT NULL,          -- 'code_mismatch' / 'duplicate_code'
     likely_cause         TEXT    NOT NULL DEFAULT '',  -- classify_mismatch() / duplicate_unresolved_reason label
 
