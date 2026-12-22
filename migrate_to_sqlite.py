@@ -178,6 +178,7 @@ def resolve_record(rec):
     # resolver below has to change raw_specimen_code from what was actually
     # typed -- kept for the report's audit trail, not stored in the database.
     resolved["specimen_code_corrected"] = False
+    resolved["duplicate_unresolved_reason"] = ""
     # Physical Test Type and Orientation (for Tensile) are allowed to end up
     # permanently blank -- '' here means "not recorded," not "unresolved."
     resolved["physical_test_type"] = pick(rec["physical_test_type"], parsed["Physical Test Type"]) or ""
@@ -392,7 +393,12 @@ def resolve_duplicate_group(recs, taken):
         if other_sample in already_taken:
             # A sibling with the other sample number already exists for this
             # identity -- renumbering would just create a new conflict there.
-            return [], recs, log_entries
+            # Return the deduplicated representatives, NOT the raw group --
+            # otherwise a row already logged as duplicate_deduplicated_exact
+            # above would also show up here as still-unresolved.
+            for r in reps:
+                r["duplicate_unresolved_reason"] = "sibling_sample_number_already_taken"
+            return [], reps, log_entries
         keep, renumber = reps[0], reps[1]
         renumber["sample_number"] = other_sample
         renumber["sample_number_inferred"] = False
@@ -404,6 +410,8 @@ def resolve_duplicate_group(recs, taken):
 
     # 3+ distinct property sets sharing one code -- no third sample number
     # exists to assign them to; left for manual review.
+    for r in reps:
+        r["duplicate_unresolved_reason"] = "three_or_more_distinct_specimens_same_code"
     return [], reps, log_entries
 
 
@@ -509,17 +517,29 @@ def write_report_csv(path, mismatches, duplicates, log_entries=()):
         w = csv.writer(f)
         w.writerow(["issue", "likely_cause", "row", "raw_specimen_code", "truck_number",
                     "well_number", "position_number", "physical_test_type",
-                    "material_test_type", "orientation", "sample_number"])
+                    "material_test_type", "orientation", "sample_number",
+                    "thickness_mm", "width_mm", "strength_mpa", "modulus_mpa"])
+
+        def props(rec):
+            return [rec.get("thickness_mm"), rec.get("width_mm"),
+                    rec.get("strength_mpa"), rec.get("modulus_mpa")]
+
         for rec in mismatches:
             w.writerow(["code_mismatch", classify_mismatch(rec), rec["row"], rec["raw_specimen_code"],
                         rec["truck_number"], rec["well_number"], rec["position_number"],
                         rec["physical_test_type"], rec["material_test_type"],
-                        rec["orientation"], rec["sample_number"]])
+                        rec["orientation"], rec["sample_number"]] + props(rec))
         for rec in duplicates:
-            w.writerow(["duplicate_code", "", rec["row"], rec["raw_specimen_code"],
-                        rec["truck_number"], rec["well_number"], rec["position_number"],
-                        rec["physical_test_type"], rec["material_test_type"],
-                        rec["orientation"], rec["sample_number"]])
+            # likely_cause here is duplicate_unresolved_reason -- either
+            # "sibling_sample_number_already_taken" (a 3rd copy is hiding
+            # somewhere) or "three_or_more_distinct_specimens_same_code".
+            # thickness/width/strength/modulus are included so you can see
+            # directly, per row, which values actually conflict -- these are
+            # exactly what resolve_duplicate_group() compares.
+            w.writerow(["duplicate_code", rec.get("duplicate_unresolved_reason", ""), rec["row"],
+                        rec["raw_specimen_code"], rec["truck_number"], rec["well_number"],
+                        rec["position_number"], rec["physical_test_type"], rec["material_test_type"],
+                        rec["orientation"], rec["sample_number"]] + props(rec))
         # Audit trail: rows that were NOT left as problems because they were
         # automatically corrected instead -- a missing Physical Test Type
         # letter restored, an exact duplicate dropped, or a duplicate's
@@ -528,7 +548,7 @@ def write_report_csv(path, mismatches, duplicates, log_entries=()):
             w.writerow([issue, "", rec["row"], rec["raw_specimen_code"],
                         rec["truck_number"], rec["well_number"], rec["position_number"],
                         rec["physical_test_type"], rec["material_test_type"],
-                        rec["orientation"], rec["sample_number"]])
+                        rec["orientation"], rec["sample_number"]] + props(rec))
 
 
 def main():
