@@ -61,7 +61,7 @@ from decimal import Decimal, InvalidOperation
 
 import openpyxl
 
-from specimen_code import parse_specimen_code
+from specimen_code import parse_specimen_code, build_specimen_code
 
 RAW_DATA_SHEET = "Raw Data"
 ASSOC_SHEETS = {
@@ -290,17 +290,11 @@ def expected_code(rec):
     ]
     if any(p is None or str(p).strip() == "" for p in required):
         return None
-    sample_component = "" if rec.get("sample_number_inferred") else str(rec["sample_number"]).strip()
-    parts = [
-        rec["truck_number"],
-        rec["well_number"],
-        rec["position_number"],
-        rec["physical_test_type"],   # '' contributes nothing, by design
-        rec["material_test_type"],
-        rec["orientation"],          # '' contributes nothing, by design
-        sample_component,            # '' contributes nothing when inferred
-    ]
-    return "".join(str(p).strip() for p in parts)
+    return build_specimen_code(
+        rec["truck_number"], rec["well_number"], rec["position_number"],
+        rec["physical_test_type"], rec["material_test_type"], rec["orientation"],
+        rec["sample_number"], rec.get("sample_number_inferred", False),
+    )
 
 
 def classify_mismatch(rec):
@@ -706,6 +700,43 @@ def main():
         print(f"    row {rec['row']} ({rec['raw_specimen_code']}): {err}")
     if len(failed) > 20:
         print(f"    ... and {len(failed) - 20} more")
+
+    print("Loading specimen_quarantine ...")
+    # Rebuilt fresh on every real load, not accumulated: quarantine should
+    # always reflect the CURRENT outstanding problems from the source sheet,
+    # not a history of past runs. The intended fix path is correcting the
+    # source sheet and re-running, not hand-editing rows in quarantine --
+    # confirmed 2026-12-22.
+    cur.execute("DELETE FROM specimen_quarantine")
+
+    def quarantine_rows():
+        for rec in mismatches:
+            yield "code_mismatch", classify_mismatch(rec), rec
+        for rec in duplicates:
+            yield "duplicate_code", rec.get("duplicate_unresolved_reason", ""), rec
+
+    n_quarantined = 0
+    for issue, likely_cause, rec in quarantine_rows():
+        cur.execute(
+            """INSERT INTO specimen_quarantine
+                 (source_row, issue, likely_cause, raw_specimen_code,
+                  truck_number, well_number, position_number, physical_test_type,
+                  material_test_type, orientation, sample_number,
+                  thickness_mm, width_mm, strength_mpa, modulus_mpa)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (rec["row"], issue, likely_cause, rec["raw_specimen_code"],
+             rec["truck_number"], rec["well_number"], rec["position_number"],
+             rec["physical_test_type"], rec["material_test_type"], rec["orientation"],
+             rec["sample_number"],
+             float(rec["thickness_mm"]) if rec.get("thickness_mm") is not None else None,
+             float(rec["width_mm"]) if rec.get("width_mm") is not None else None,
+             float(rec["strength_mpa"]) if rec.get("strength_mpa") is not None else None,
+             float(rec["modulus_mpa"]) if rec.get("modulus_mpa") is not None else None),
+        )
+        n_quarantined += 1
+    conn.commit()
+    print(f"  {n_quarantined} rows quarantined ({len(mismatches)} mismatches, "
+          f"{len(duplicates)} unresolved duplicates).")
 
     for table_name, recs in assoc_records.items():
         print(f"Loading {table_name} ...")

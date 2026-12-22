@@ -72,3 +72,25 @@ def parse_specimen_code(code: str) -> dict:
         "Physical Test Type": phys_val, "Material Test Type": mat_val,
         "Orientation": ori_val, "Sample Number": sample_val,
     }
+
+
+def build_specimen_code(truck_number, well_number, position_number,
+                         physical_test_type, material_test_type, orientation,
+                         sample_number, sample_number_inferred=False):
+    """The inverse of parse_specimen_code(): builds the code string from its
+    components. Used by both migrate_to_sqlite.py (to check a historical
+    code against its own columns) and edit_specimen.py (to keep a
+    specimen's stored code in sync after an identity field is corrected by
+    hand) -- kept here so the two can never disagree on the rule.
+
+    Physical Test Type and Orientation contribute nothing when blank -- by
+    design, not every historical row has them (confirmed 2026-12-22). Sample
+    Number contributes nothing when sample_number_inferred is True: an
+    inferred row's code genuinely never had that digit typed into it, so the
+    rebuilt code must match what's actually on record, not add a digit that
+    was never there. This mirrors the schema's specimen_code_check generated
+    column exactly."""
+    sample_component = "" if sample_number_inferred else str(sample_number)
+    parts = [truck_number, well_number, position_number, physical_test_type,
+             material_test_type, orientation, sample_component]
+    return "".join(str(p).strip() if p is not None else "" for p in parts)

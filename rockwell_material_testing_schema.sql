@@ -136,6 +136,43 @@ CREATE INDEX idx_lookup ON specimens (
 );
 
 -- ----------------------------------------------------------------------------
+-- Specimen quarantine: rows that failed validation during migration (or, in
+-- future, live ingestion) and so were never inserted into specimens. Lives in
+-- the database -- not just in migrate_to_sqlite.py's problems.csv report --
+-- so a future dashboard page can list and correct every outstanding problem
+-- specimen directly, confirmed 2026-12-22. Deliberately much looser than
+-- specimens: no NOT NULL/CHECK/UNIQUE constraints on the identity columns,
+-- because an unresolvable or conflicting identity is exactly why a row ends
+-- up here. Once a quarantined row is corrected (by hand, or eventually via
+-- the dashboard), it should be inserted into specimens and deleted from here
+-- -- this table is not itself a second home for good data.
+-- ----------------------------------------------------------------------------
+CREATE TABLE specimen_quarantine (
+    quarantine_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_row          INTEGER,                  -- original "Raw Data" sheet row number, for traceability
+    issue                TEXT    NOT NULL,          -- 'code_mismatch' / 'duplicate_code'
+    likely_cause         TEXT    NOT NULL DEFAULT '',  -- classify_mismatch() / duplicate_unresolved_reason label
+
+    raw_specimen_code    TEXT,                     -- the code as entered in the sheet, unresolved
+    truck_number         TEXT,
+    well_number          TEXT,
+    position_number      TEXT,
+    physical_test_type   TEXT,
+    material_test_type   TEXT,
+    orientation          TEXT,
+    sample_number        INTEGER,
+
+    thickness_mm         REAL,
+    width_mm              REAL,
+    strength_mpa           REAL,
+    modulus_mpa             REAL,
+
+    status                TEXT    NOT NULL DEFAULT 'pending',  -- 'pending' / 'resolved'
+    notes                  TEXT,
+    created_at             TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- ----------------------------------------------------------------------------
 -- Per-physical-test result tables: only the values actually measured for
 -- that test. No P1..P6 lookup columns -- those are computed on demand
 -- (see the view + example queries below), so this never needs new columns

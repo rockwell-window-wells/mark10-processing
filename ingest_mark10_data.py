@@ -171,7 +171,22 @@ def read_rsl_file(filepath):
             if reading_data:
                 data_lines.append(line.strip().split(delim))
 
-    df = pd.DataFrame(data_lines, columns=headers)
+    # A line with a different field count than the header can't be matched up
+    # to columns -- pandas currently pads short ones with NaN (silently
+    # losing whatever values that mapping would have gotten wrong anyway) and
+    # a future pandas version will just raise. Drop and log instead, so a
+    # row that's actually missing data for a real specimen is visible rather
+    # than silently turning into NaNs.
+    expected_len = len(headers)
+    clean_lines = []
+    for line in data_lines:
+        if len(line) != expected_len:
+            logger.warning(f"{filepath}: skipping malformed Results row "
+                           f"({len(line)} fields, expected {expected_len}): {line}")
+            continue
+        clean_lines.append(line)
+
+    df = pd.DataFrame(clean_lines, columns=headers)
     dtype_dict = {
         'Run No.': int, 'Status': str, 'Specimen Code': str, 'Specimen Number': str,
         'Specimen Thickness': float, 'Specimen Width': float, 'Date': str, 'Time': str,
