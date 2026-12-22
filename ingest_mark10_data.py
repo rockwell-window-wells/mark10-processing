@@ -57,6 +57,7 @@ from sklearn.linear_model import LinearRegression
 
 from specimen_writer import SpecimenWriter
 from specimen_code import parse_specimen_code, build_specimen_code, properties_equal
+import config
 
 logger = logging.getLogger("ingest_mark10_data")
 
@@ -593,12 +594,12 @@ def run_directory(directory, test_type, strain_start, strain_end, writer,
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--tensile-dir", default="/home/engineering/mark10_incoming/tensile",
+    ap.add_argument("--tensile-dir", default=config.get_tensile_dir(),
                     help="Folder containing tensile .log.csv/.rsl.csv files "
-                         "(default /home/engineering/mark10_incoming/tensile)")
-    ap.add_argument("--flexural-dir", default="/home/engineering/mark10_incoming/flexural",
+                         "(default: mark10_incoming.tensile_dir in config.yaml)")
+    ap.add_argument("--flexural-dir", default=config.get_flexural_dir(),
                     help="Folder containing flexural .log.csv/.rsl.csv files "
-                         "(default /home/engineering/mark10_incoming/flexural)")
+                         "(default: mark10_incoming.flexural_dir in config.yaml)")
     ap.add_argument("--dry-run", action="store_true",
                     help="Parse and compute only. Opens the database read-only (so already-done "
                          "status and duplicate-code checks against existing data are still "
@@ -610,23 +611,24 @@ def main():
                     help=f"Stop retrying a file that has failed this many times (default {MAX_ATTEMPTS_DEFAULT})")
     ap.add_argument("--no-curve", action="store_true",
                     help="Don't save per-specimen stress-strain curve CSVs")
-    ap.add_argument("--output-subdir", default="/home/engineering/material_testing_data",
+    ap.add_argument("--output-subdir", default=config.get_curve_output_dir(),
                     help="Base folder for curve CSVs -- tensile goes into "
                          "<output-subdir>/tensile_processed, flexural into "
-                         "<output-subdir>/flexural_processed. Defaults to an absolute path "
-                         "outside the --tensile-dir/--flexural-dir trees (mark10_incoming) on "
-                         "purpose: those folders are synced one-way from the Mark 10 laptop "
-                         "via Syncthing, and anything this script writes into them would "
-                         "otherwise sit there as an un-synced local change. Pass a relative "
-                         "name instead if you want curves written inside the scanned "
-                         "directory as before.")
+                         "<output-subdir>/flexural_processed. Defaults to "
+                         "curve_output.base_dir in config.yaml, which should be an "
+                         "absolute path outside the --tensile-dir/--flexural-dir trees "
+                         "(mark10_incoming) on purpose: those folders are synced "
+                         "one-way from the Mark 10 laptop via Syncthing, and anything "
+                         "this script writes into them would otherwise sit there as an "
+                         "un-synced local change. Pass a relative name instead if you "
+                         "want curves written inside the scanned directory as before.")
     ap.add_argument("--tensile-strain-start", type=float, default=DEFAULT_TENSILE_STRAIN[0])
     ap.add_argument("--tensile-strain-end", type=float, default=DEFAULT_TENSILE_STRAIN[1])
     ap.add_argument("--flexural-strain-start", type=float, default=DEFAULT_FLEXURAL_STRAIN[0])
     ap.add_argument("--flexural-strain-end", type=float, default=DEFAULT_FLEXURAL_STRAIN[1])
-    ap.add_argument("--db-path", default="/home/engineering/material_testing_data/material_testing.db",
+    ap.add_argument("--db-path", default=config.get_db_path(),
                     help="Path to the SQLite database file "
-                         "(default /home/engineering/material_testing_data/material_testing.db)")
+                         "(default: database.path in config.yaml)")
     ap.add_argument("--skip-tensile", action="store_true",
                     help="Don't process the tensile folder this run (e.g. when reprocessing "
                          "just flexural with a different strain window)")
