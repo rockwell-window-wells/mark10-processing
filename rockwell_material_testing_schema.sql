@@ -84,14 +84,32 @@ CREATE TABLE specimens (
     physical_test_type  TEXT    NOT NULL DEFAULT '',  -- 'P' Pull-off / 'I' Impact / 'T' (tank) / '' not recorded
     material_test_type  TEXT    NOT NULL,   -- 'F' Flexural / 'T' Tensile
     orientation         TEXT    NOT NULL DEFAULT '',  -- 'V' / 'H' / '' not recorded (see note above)
-    sample_number       INTEGER NOT NULL,   -- always 1 or 2
+    sample_number       INTEGER NOT NULL,   -- always 1 or 2 -- always a real value, see below
+    sample_number_inferred INTEGER NOT NULL DEFAULT 0,  -- 0/1, see note below
 
     specimen_code       TEXT    NOT NULL,   -- as entered (was "Raw Specimen Code")
 
+    -- sample_number_inferred: confirmed 2026-12-22 that operators increasingly
+    -- omitted the trailing sample digit from the code over roughly the last 6
+    -- months, as fewer duplicate specimens were taken -- but unlike
+    -- physical_test_type/orientation, sample_number can't just be left blank:
+    -- it's a real business value you confirmed is safe to infer (1, unless a
+    -- sibling specimen with sample_number=1 already exists for the same
+    -- Truck+Well+Position+PhysicalTestType+MaterialTestType+Orientation, in
+    -- which case 2). migrate_to_sqlite.py does that inference during the
+    -- historical load. sample_number_inferred=1 marks a row where this
+    -- happened, so specimen_code_check below doesn't expect to find a digit
+    -- in the code that was never actually typed -- it's the same
+    -- "stored value vs. what the code text literally contains" split as
+    -- orientation_resolved, just handled inside the generated column instead
+    -- of a separate view, because sample_number (unlike orientation) must
+    -- always have a real 1-or-2 value and can't just stay ''.
+    --
     -- Replaces the "Specimen Code" concat column + "Specimen Code Check" formula
     specimen_code_check TEXT GENERATED ALWAYS AS (
         truck_number || well_number || position_number ||
-        physical_test_type || material_test_type || orientation || sample_number
+        physical_test_type || material_test_type || orientation ||
+        CASE WHEN sample_number_inferred = 1 THEN '' ELSE sample_number END
     ) STORED,
 
     thickness_mm            REAL,

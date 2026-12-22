@@ -37,9 +37,10 @@ import sqlite3
 _SPECIMEN_FIELDS = [
     "truck_number", "well_number", "position_number", "is_side",
     "physical_test_type", "material_test_type", "orientation", "sample_number",
-    "specimen_code", "thickness_mm", "width_mm", "strength_mpa", "modulus_mpa",
-    "modulus_regression_mpa", "chord_strain_start", "chord_strain_end",
-    "curve_file_path", "fiber_percentage", "avg_fiber_length_mm", "notes",
+    "sample_number_inferred", "specimen_code", "thickness_mm", "width_mm",
+    "strength_mpa", "modulus_mpa", "modulus_regression_mpa", "chord_strain_start",
+    "chord_strain_end", "curve_file_path", "fiber_percentage",
+    "avg_fiber_length_mm", "notes",
 ]
 
 
@@ -71,6 +72,7 @@ class SpecimenWriter:
     def insert_specimen(self, *, truck_number, well_number, position_number,
                          is_side, physical_test_type, material_test_type,
                          orientation, sample_number, specimen_code,
+                         sample_number_inferred=False,
                          thickness_mm=None, width_mm=None, strength_mpa=None,
                          modulus_mpa=None, modulus_regression_mpa=None,
                          chord_strain_start=None, chord_strain_end=None,
@@ -79,10 +81,17 @@ class SpecimenWriter:
         """Plain INSERT -- fails with IntegrityError on a duplicate specimen_code.
         Use this for a first-time bulk load (e.g. migrate_to_sqlite.py). For the
         automated ingester, which may see the same specimen again on a
-        reprocess, use upsert_specimen() instead."""
+        reprocess, use upsert_specimen() instead.
+
+        sample_number_inferred defaults to False -- live Mark 10 data always
+        has a literal sample digit in the code, so ingest_mark10_data.py never
+        needs to pass this. It's only True for historical rows where
+        migrate_to_sqlite.py had to infer the sample number (see the schema
+        file's note on sample_number_inferred)."""
         values = dict(locals())
         values.pop("self")
         values["is_side"] = _to_sqlite_bool(values["is_side"])
+        values["sample_number_inferred"] = 1 if sample_number_inferred else 0
         self.cur.execute(
             f"""INSERT INTO specimens ({", ".join(_SPECIMEN_FIELDS)})
                 VALUES ({", ".join(["?"] * len(_SPECIMEN_FIELDS))})""",
@@ -94,6 +103,7 @@ class SpecimenWriter:
     def upsert_specimen(self, *, truck_number, well_number, position_number,
                          is_side, physical_test_type, material_test_type,
                          orientation, sample_number, specimen_code,
+                         sample_number_inferred=False,
                          thickness_mm=None, width_mm=None, strength_mpa=None,
                          modulus_mpa=None, modulus_regression_mpa=None,
                          chord_strain_start=None, chord_strain_end=None,
@@ -107,10 +117,14 @@ class SpecimenWriter:
         well_number, position_number, physical_test_type, material_test_type,
         orientation and sample_number are the specimen's identity and are
         never changed by the update half of this statement -- only what a
-        reprocess could legitimately produce a new value for."""
+        reprocess could legitimately produce a new value for.
+
+        sample_number_inferred defaults to False -- see insert_specimen()'s
+        docstring; live Mark 10 data never needs to pass this."""
         values = dict(locals())
         values.pop("self")
         values["is_side"] = _to_sqlite_bool(values["is_side"])
+        values["sample_number_inferred"] = 1 if sample_number_inferred else 0
         self.cur.execute(
             f"""INSERT INTO specimens ({", ".join(_SPECIMEN_FIELDS)})
                 VALUES ({", ".join(["?"] * len(_SPECIMEN_FIELDS))})

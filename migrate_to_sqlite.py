@@ -168,6 +168,12 @@ def resolve_record(rec):
     resolved["sample_number"] = (
         rec["sample_number"] if rec["sample_number"] is not None else to_int(parsed["Sample Number"])
     )
+    # True only if infer_missing_sample_numbers() below has to assign a value
+    # because neither the column nor the code has one -- not set here, since
+    # that inference needs visibility across every row (to know which sample
+    # numbers are already taken for a given specimen identity), not just this
+    # one record.
+    resolved["sample_number_inferred"] = False
     # Physical Test Type and Orientation (for Tensile) are allowed to end up
     # permanently blank -- '' here means "not recorded," not "unresolved."
     resolved["physical_test_type"] = pick(rec["physical_test_type"], parsed["Physical Test Type"]) or ""
@@ -175,15 +181,70 @@ def resolve_record(rec):
     return resolved
 
 
+def infer_missing_sample_numbers(resolved_records):
+    """Mutates resolved_records in place: for any record whose sample_number
+    is still None after resolve_record() (no digit in the column OR the
+    code), assigns 1 unless a sibling record (same Truck+Well+Position+
+    PhysicalTestType+MaterialTestType+Orientation) already has sample_number
+    1, in which case assigns 2 -- confirmed 2026-12-22: operators
+    increasingly omitted the trailing digit over roughly the last 6 months as
+    fewer duplicate specimens were taken, and the safe default is 1 unless a
+    sibling 1 already exists. If both 1 and 2 are already taken for that
+    identity, the record is left unresolved (a genuine conflict -- a 3rd
+    sample would be undefined, and is reported as such rather than guessed).
+    Only considers a record eligible if truck/well/position/material_test_type
+    are all already resolved; an otherwise-broken row isn't a candidate for
+    this inference."""
+    def key_of(r):
+        return (r["truck_number"], r["well_number"], r["position_number"],
+                r["physical_test_type"], r["material_test_type"], r["orientation"])
+
+    taken = {}
+    for r in resolved_records:
+        if r["sample_number"] is not None:
+            taken.setdefault(key_of(r), set()).add(int(r["sample_number"]))
+
+    for r in resolved_records:
+        if r["sample_number"] is not None:
+            continue
+        required_present = all(
+            r[f] is not None and str(r[f]).strip() != ""
+            for f in ("truck_number", "well_number", "position_number", "material_test_type")
+        )
+        if not required_present:
+            continue
+        used = taken.setdefault(key_of(r), set())
+        if 1 not in used:
+            r["sample_number"] = 1
+            r["sample_number_inferred"] = True
+            used.add(1)
+        elif 2 not in used:
+            r["sample_number"] = 2
+            r["sample_number_inferred"] = True
+            used.add(2)
+        # else: both 1 and 2 already taken for this identity -- a genuine,
+        # unresolvable conflict. Leave sample_number as None; it stays
+        # flagged as a mismatch (classify_mismatch reports it the same as
+        # any other unresolvable sample number).
+
+
 def expected_code(rec):
-    """rec should already be the output of resolve_record(), not the raw
-    column values -- see that function's docstring. Truck Number, Well
-    Number, Position Number, Material Test Type and Sample Number are always
-    required, even after the code-parsing fallback: a row where one of these
-    can't be determined from either the column or the code is a genuine
-    problem (Position Number in particular should always be knowable --
-    confirmed 2026-12-22 -- so a blank there is never treated as a legitimate
-    gap the way Physical Test Type/Orientation can be)."""
+    """rec should already be the output of resolve_record() (and, if it ran,
+    infer_missing_sample_numbers()), not the raw column values -- see those
+    functions' docstrings. Truck Number, Well Number, Position Number,
+    Material Test Type and Sample Number are always required: a row where one
+    of these can't be determined (from the column, the code, or -- for
+    Sample Number only -- inference) is a genuine problem (Position Number in
+    particular should always be knowable -- confirmed 2026-12-22 -- so a
+    blank there is never treated as a legitimate gap the way Physical Test
+    Type/Orientation can be).
+
+    Sample Number contributes '' instead of its digit when
+    sample_number_inferred is True -- matching the schema's
+    specimen_code_check CASE logic -- since an inferred row's code genuinely
+    never had that digit typed into it; comparing against a digit that was
+    never there would make every inferred row fail validation even though
+    the inference itself is correct."""
     required = [
         rec["truck_number"],
         rec["well_number"],
@@ -193,6 +254,7 @@ def expected_code(rec):
     ]
     if any(p is None or str(p).strip() == "" for p in required):
         return None
+    sample_component = "" if rec.get("sample_number_inferred") else str(rec["sample_number"]).strip()
     parts = [
         rec["truck_number"],
         rec["well_number"],
@@ -200,20 +262,28 @@ def expected_code(rec):
         rec["physical_test_type"],   # '' contributes nothing, by design
         rec["material_test_type"],
         rec["orientation"],          # '' contributes nothing, by design
-        rec["sample_number"],
+        sample_component,            # '' contributes nothing when inferred
     ]
     return "".join(str(p).strip() for p in parts)
 
 
 def classify_mismatch(rec):
-    """Best-effort label for *why* a row failed validation, so 476 mismatch
-    rows can be triaged as a handful of patterns instead of read one by one.
-    Purely diagnostic -- doesn't change whether the row is treated as good
-    or bad, just adds a 'likely_cause' column to the report."""
+    """Best-effort label for *why* a row failed validation, so hundreds of
+    mismatch rows can be triaged as a handful of patterns instead of read one
+    by one. Purely diagnostic -- doesn't change whether the row is treated as
+    good or bad, just adds a 'likely_cause' column to the report."""
     if rec["position_number"] is None or str(rec["position_number"]).strip() == "":
         return "position_unresolvable"
     if rec["sample_number"] is None or str(rec["sample_number"]).strip() == "":
-        return "sample_number_unresolvable"
+        required_present = all(
+            rec[f] is not None and str(rec[f]).strip() != ""
+            for f in ("truck_number", "well_number", "position_number", "material_test_type")
+        )
+        # If the identity was otherwise complete, infer_missing_sample_numbers()
+        # DID attempt this row and came up empty -- meaning both 1 and 2 are
+        # already taken for that specimen identity, a genuine conflict rather
+        # than a simple gap.
+        return "sample_number_conflict" if required_present else "sample_number_unresolvable"
 
     exp = "".join(str(p).strip() for p in [
         rec["truck_number"], rec["well_number"], rec["position_number"],
@@ -231,14 +301,20 @@ def classify_mismatch(rec):
 def validate_raw_data(records):
     """Returns (good_records, mismatch_rows, duplicate_rows). Each record is
     passed through resolve_record() first, so a blank column that's
-    recoverable from the code gets filled in before validation -- the
-    records returned here (including in 'good') carry the resolved values,
-    not the original possibly-blank column values, since those are what
-    should actually get inserted into the database."""
+    recoverable from the code gets filled in before validation. Then
+    infer_missing_sample_numbers() runs once over the WHOLE resolved set
+    (it needs to see every record to know which sample numbers are already
+    taken for a given specimen identity) before any row is judged valid or
+    not. The records returned here (including in 'good') carry the resolved
+    (and possibly inferred) values, not the original possibly-blank column
+    values, since those are what should actually get inserted into the
+    database."""
+    resolved_records = [resolve_record(rec) for rec in records]
+    infer_missing_sample_numbers(resolved_records)
+
     seen = {}
     mismatches = []
-    for rec in records:
-        resolved = resolve_record(rec)
+    for resolved in resolved_records:
         exp = expected_code(resolved)
         if exp is None or exp != resolved["raw_specimen_code"]:
             mismatches.append(resolved)
@@ -332,7 +408,8 @@ def main():
     print(f"  Raw Data: {len(raw_records)} specimen rows")
 
     good, mismatches, duplicates = validate_raw_data(raw_records)
-    print(f"  Valid specimens:      {len(good)}")
+    n_inferred = sum(1 for rec in good if rec.get("sample_number_inferred"))
+    print(f"  Valid specimens:      {len(good)}  ({n_inferred} with an inferred sample number)")
     print(f"  Code mismatches:      {len(mismatches)}")
     if mismatches:
         causes = {}
@@ -397,15 +474,16 @@ def main():
                 """INSERT INTO specimens
                      (truck_number, well_number, position_number, is_side,
                       physical_test_type, material_test_type, orientation,
-                      sample_number, specimen_code, thickness_mm, width_mm,
-                      strength_mpa, modulus_mpa, fiber_percentage,
-                      avg_fiber_length_mm, notes)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                      sample_number, sample_number_inferred, specimen_code,
+                      thickness_mm, width_mm, strength_mpa, modulus_mpa,
+                      fiber_percentage, avg_fiber_length_mm, notes)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (str(rec["truck_number"]).strip(), str(rec["well_number"]).strip(),
                  str(rec["position_number"]).strip(),
                  None if rec["is_side"] is None else int(rec["is_side"]),
                  str(rec["physical_test_type"]).strip(), str(rec["material_test_type"]).strip(),
                  str(rec["orientation"]).strip(), rec["sample_number"],
+                 1 if rec.get("sample_number_inferred") else 0,
                  rec["raw_specimen_code"],
                  float(rec["thickness_mm"]) if rec["thickness_mm"] is not None else None,
                  float(rec["width_mm"]) if rec["width_mm"] is not None else None,
