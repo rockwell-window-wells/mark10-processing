@@ -55,6 +55,7 @@ from scipy.signal import savgol_filter
 from sklearn.linear_model import LinearRegression
 
 from specimen_writer import SpecimenWriter
+from specimen_code import parse_specimen_code
 
 logger = logging.getLogger("ingest_mark10_data")
 
@@ -69,55 +70,9 @@ MAX_ATTEMPTS_DEFAULT = 3
 
 # ============================================================================
 # Carried over from process_data.py, unchanged except removing GUI coupling
+# (parse_specimen_code itself now lives in specimen_code.py, shared with
+# migrate_to_sqlite.py)
 # ============================================================================
-
-def parse_specimen_code(code: str) -> dict:
-    """Break a specimen code into its component parts. See process_data.py's
-    original docstring for the format and the Physical/Material 'T' ambiguity
-    this resolves by position in the string."""
-    keys = ("Truck Number", "Well Number", "Position Number",
-            "Physical Test Type", "Material Test Type", "Orientation", "Sample Number")
-    if not isinstance(code, str) or not code.strip():
-        return {k: None for k in keys}
-
-    s = code.strip()
-    truck    = re.search(r'(T\d{3})', s, re.IGNORECASE)
-    well     = re.search(r'(W\d{1,2})', s, re.IGNORECASE)
-    position = re.search(r'(P\d{1,2})', s, re.IGNORECASE)
-
-    truck_val    = truck.group(1).upper()    if truck    else None
-    well_val     = well.group(1).upper()     if well     else None
-    position_val = position.group(1).upper() if position else None
-
-    suffix = s
-    for pat in (r'T\d{3}', r'W\d{1,2}', r'P\d{1,2}'):
-        suffix = re.sub(pat, '', suffix, flags=re.IGNORECASE)
-    suffix = suffix.strip()
-
-    sample_match = re.search(r'([12])$', suffix)
-    sample_val   = sample_match.group(1) if sample_match else None
-    if sample_match:
-        suffix = suffix[:sample_match.start()].strip()
-
-    ori_match = re.search(r'([VH])$', suffix, re.IGNORECASE)
-    ori_val   = ori_match.group(1).upper() if ori_match else None
-    if ori_match:
-        suffix = suffix[:ori_match.start()].strip()
-
-    mat_match = re.search(r'([FT])$', suffix, re.IGNORECASE)
-    mat_val   = mat_match.group(1).upper() if mat_match else None
-    if mat_match:
-        suffix = suffix[:mat_match.start()].strip()
-
-    phys_match = re.search(r'([PIT])$', suffix, re.IGNORECASE)
-    phys_val   = phys_match.group(1).upper() if phys_match else None
-
-    return {
-        "Truck Number": truck_val, "Well Number": well_val, "Position Number": position_val,
-        "Physical Test Type": phys_val, "Material Test Type": mat_val,
-        "Orientation": ori_val, "Sample Number": sample_val,
-    }
-
 
 def apply_savgol_filter(data, window_size, poly_order):
     if window_size % 2 == 0:

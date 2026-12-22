@@ -31,6 +31,24 @@ What "validation" checks, per specimen row:
       column.
     - the Raw Specimen Code is unique across the whole sheet -- same check as
       the old "Specimen Unique Check" column.
+
+Component columns that are blank are first resolved from the Raw Specimen
+Code itself via the same parser ingest_mark10_data.py uses on live Mark 10
+data (specimen_code.parse_specimen_code) -- confirmed 2026-12-22. This
+recovers two different situations correctly:
+    - a row whose split columns were simply never filled in, even though the
+      code itself is fully well-formed (recovered, not flagged).
+    - a row from before a given component was tracked at all, where the
+      code itself never included it either (Physical Test Type, and
+      Orientation for Tensile specimens, are allowed to end up genuinely
+      blank -- '' is a legitimate permanent value there, not a problem. See
+      the schema file for why that's stored as '' rather than NULL).
+Truck Number, Well Number, Position Number, Material Test Type and Sample
+Number are never allowed to end up blank, even after the code-parsing
+fallback -- Position Number specifically should always be knowable, so a
+row where it can't be resolved from either the column or the code is a
+genuine problem, not a gap to accept silently.
+
 A row that fails either check is never inserted (the specimens table's own
 CHECK/UNIQUE constraints would reject it anyway) -- it's collected into the
 report instead, so you find out about legacy bad data on your own terms.
@@ -42,6 +60,8 @@ import sys
 from decimal import Decimal, InvalidOperation
 
 import openpyxl
+
+from specimen_code import parse_specimen_code
 
 RAW_DATA_SHEET = "Raw Data"
 ASSOC_SHEETS = {
@@ -122,13 +142,48 @@ def read_raw_data(ws):
         yield rec
 
 
+def resolve_record(rec):
+    """Returns a NEW dict, built from rec, with any blank identity column
+    (truck/well/position/physical/material/orientation/sample) filled in by
+    parsing rec['raw_specimen_code'] -- confirmed 2026-12-22 this is safe:
+    the code is the authoritative source, and a column that's blank because
+    the breakout was simply never filled in (even though the code itself is
+    valid) shouldn't be flagged as a problem when it's recoverable. Does not
+    mutate rec. Fields the column already has are left exactly as entered
+    (and still get cross-checked against the code in expected_code() below --
+    this fallback only ever fills gaps, it never overrides an entered
+    value)."""
+    parsed = parse_specimen_code(rec["raw_specimen_code"])
+    resolved = dict(rec)
+
+    def pick(col_value, parsed_value):
+        if col_value is not None and str(col_value).strip() != "":
+            return str(col_value).strip()
+        return parsed_value  # already upper-cased by the parser, or None
+
+    resolved["truck_number"] = pick(rec["truck_number"], parsed["Truck Number"])
+    resolved["well_number"] = pick(rec["well_number"], parsed["Well Number"])
+    resolved["position_number"] = pick(rec["position_number"], parsed["Position Number"])
+    resolved["material_test_type"] = pick(rec["material_test_type"], parsed["Material Test Type"])
+    resolved["sample_number"] = (
+        rec["sample_number"] if rec["sample_number"] is not None else to_int(parsed["Sample Number"])
+    )
+    # Physical Test Type and Orientation (for Tensile) are allowed to end up
+    # permanently blank -- '' here means "not recorded," not "unresolved."
+    resolved["physical_test_type"] = pick(rec["physical_test_type"], parsed["Physical Test Type"]) or ""
+    resolved["orientation"] = pick(rec["orientation"], parsed["Orientation"]) or ""
+    return resolved
+
+
 def expected_code(rec):
-    """physical_test_type and orientation are allowed to be '' (not
-    recorded) -- confirmed 2026-12-22 this is a real, permanent state for
-    older specimens, not missing data to flag. They contribute nothing to
-    the concatenation when blank, matching how those older codes were
-    actually built. The other five components are always required --
-    a blank there is a genuine problem, not an optional field."""
+    """rec should already be the output of resolve_record(), not the raw
+    column values -- see that function's docstring. Truck Number, Well
+    Number, Position Number, Material Test Type and Sample Number are always
+    required, even after the code-parsing fallback: a row where one of these
+    can't be determined from either the column or the code is a genuine
+    problem (Position Number in particular should always be knowable --
+    confirmed 2026-12-22 -- so a blank there is never treated as a legitimate
+    gap the way Physical Test Type/Orientation can be)."""
     required = [
         rec["truck_number"],
         rec["well_number"],
@@ -151,15 +206,21 @@ def expected_code(rec):
 
 
 def validate_raw_data(records):
-    """Returns (good_records, mismatch_rows, duplicate_rows)."""
+    """Returns (good_records, mismatch_rows, duplicate_rows). Each record is
+    passed through resolve_record() first, so a blank column that's
+    recoverable from the code gets filled in before validation -- the
+    records returned here (including in 'good') carry the resolved values,
+    not the original possibly-blank column values, since those are what
+    should actually get inserted into the database."""
     seen = {}
     mismatches = []
     for rec in records:
-        exp = expected_code(rec)
-        if exp is None or exp != rec["raw_specimen_code"]:
-            mismatches.append(rec)
+        resolved = resolve_record(rec)
+        exp = expected_code(resolved)
+        if exp is None or exp != resolved["raw_specimen_code"]:
+            mismatches.append(resolved)
             continue
-        seen.setdefault(rec["raw_specimen_code"], []).append(rec)
+        seen.setdefault(resolved["raw_specimen_code"], []).append(resolved)
 
     good = []
     duplicates = []
