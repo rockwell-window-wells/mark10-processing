@@ -18,28 +18,29 @@ instead of a CSV row, it's a database upsert, and instead of a registry CSV,
 it's the processed_log_files table.
 
 Usage:
+    # --tensile-dir/--flexural-dir default to
+    # /home/engineering/mark10_incoming/tensile and .../flexural, so a plain
+    # run with no arguments processes both.
+
     # One-time (or ad hoc): see what would happen, no DB writes, no files
     # written anywhere.
-    python ingest_mark10_data.py \
-        --tensile-dir  "/home/engineering/mark10_incoming/Tensile_Tests" \
-        --flexural-dir "/home/engineering/mark10_incoming/Flexural_Tests" \
-        --dry-run
+    python ingest_mark10_data.py --dry-run
 
     # Normal run (e.g. from cron every 10-15 minutes): processes only files
     # not already in processed_log_files.
-    python ingest_mark10_data.py \
-        --tensile-dir  "/home/engineering/mark10_incoming/Tensile_Tests" \
-        --flexural-dir "/home/engineering/mark10_incoming/Flexural_Tests" \
-        --db-path "/home/engineering/material_testing/material_testing.db"
+    python ingest_mark10_data.py
 
     # Reprocess everything in the tensile folder with a different chord
     # modulus strain window (e.g. to compare against the toe-corrected
-    # default). Updates existing specimen rows in place (upsert), it does
-    # not duplicate them.
+    # default), without touching flexural this run. Updates existing
+    # specimen rows in place (upsert), it does not duplicate them.
     python ingest_mark10_data.py \
-        --tensile-dir "/home/engineering/mark10_incoming/Tensile_Tests" \
-        --db-path "/home/engineering/material_testing/material_testing.db" \
+        --skip-flexural \
         --reprocess --tensile-strain-start 0.0005 --tensile-strain-end 0.0025
+
+    # Point at folders other than the defaults, e.g. for a one-off directory:
+    python ingest_mark10_data.py \
+        --tensile-dir "/some/other/folder" --skip-flexural
 """
 import argparse
 import logging
@@ -290,11 +291,25 @@ def list_log_rsl_files(directory):
     df["Filepath"] = [os.path.join(directory, f) for f in df["File"]]
     df["Data"] = [".log" in f for f in df["File"]]
     df["Results"] = [".rsl" in f for f in df["File"]]
+    # An empty directory produces a 0-row frame; pandas then can't infer bool
+    # dtype for "Data"/"Results" from an empty list (defaults to float64),
+    # which silently breaks df[df["Data"]] below (drops every column instead
+    # of returning 0 rows). Force the dtype explicitly so an empty folder --
+    # now a routine occurrence, since both --tensile-dir/--flexural-dir are
+    # scanned on every run by default -- doesn't crash the whole run.
+    df["Data"] = df["Data"].astype(bool)
+    df["Results"] = df["Results"].astype(bool)
     return df
 
 
-def save_curve_csv(directory, specimen_code, specimen_info, dfdata, output_subdir):
-    out_dir = os.path.join(directory, output_subdir, "curves")
+def save_curve_csv(directory, specimen_code, specimen_info, dfdata, output_subdir, test_type):
+    # If output_subdir is an absolute path, os.path.join discards `directory`
+    # entirely and uses output_subdir as the base -- this is deliberate: it's
+    # how curve output stays out of mark10_incoming (the Syncthing-watched
+    # raw-data folder; see the --output-subdir default below) and lands
+    # instead in material_testing_data/tensile_processed or
+    # .../flexural_processed, confirmed 2026-12-22.
+    out_dir = os.path.join(directory, output_subdir, f"{test_type}_processed")
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{specimen_code}.csv")
     with open(path, 'w') as f:
@@ -328,7 +343,7 @@ def process_one_tensile(filepath, df_rsl_combined, strain_start, strain_end,
         'Modulus of Elasticity - Chord': Et_chord, 'Modulus of Elasticity - Regression': Et_regr,
         'Chord Modulus Strain Start': strain_start, 'Chord Modulus Strain End': strain_end,
     }
-    curve_path = save_curve_csv(directory, specimen, specimen_info, dfdata, output_subdir) if keep_curve else None
+    curve_path = save_curve_csv(directory, specimen, specimen_info, dfdata, output_subdir, "tensile") if keep_curve else None
     return specimen, thickness, width, uts, Et_chord, Et_regr, curve_path
 
 
@@ -362,7 +377,7 @@ def process_one_flexural(filepath, df_rsl_combined, strain_start, strain_end,
         'Modulus of Elasticity - Chord': Et_chord, 'Modulus of Elasticity - Regression': Et_regr,
         'Chord Modulus Strain Start': strain_start, 'Chord Modulus Strain End': strain_end,
     }
-    curve_path = save_curve_csv(directory, specimen, specimen_info, dfnew, output_subdir) if keep_curve else None
+    curve_path = save_curve_csv(directory, specimen, specimen_info, dfnew, output_subdir, "flexural") if keep_curve else None
     return specimen, thickness, width, ufs, Et_chord, Et_regr, curve_path
 
 
@@ -445,8 +460,12 @@ def run_directory(directory, test_type, strain_start, strain_end, writer,
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--tensile-dir", help="Folder containing tensile .log.csv/.rsl.csv files")
-    ap.add_argument("--flexural-dir", help="Folder containing flexural .log.csv/.rsl.csv files")
+    ap.add_argument("--tensile-dir", default="/home/engineering/mark10_incoming/tensile",
+                    help="Folder containing tensile .log.csv/.rsl.csv files "
+                         "(default /home/engineering/mark10_incoming/tensile)")
+    ap.add_argument("--flexural-dir", default="/home/engineering/mark10_incoming/flexural",
+                    help="Folder containing flexural .log.csv/.rsl.csv files "
+                         "(default /home/engineering/mark10_incoming/flexural)")
     ap.add_argument("--dry-run", action="store_true", help="Parse and compute only; no DB writes")
     ap.add_argument("--reprocess", action="store_true",
                     help="Recompute files even if already marked success (upserts, does not duplicate)")
@@ -454,37 +473,49 @@ def main():
                     help=f"Stop retrying a file that has failed this many times (default {MAX_ATTEMPTS_DEFAULT})")
     ap.add_argument("--no-curve", action="store_true",
                     help="Don't save per-specimen stress-strain curve CSVs")
-    ap.add_argument("--output-subdir", default="processed",
-                    help="Subfolder name (inside each test-type directory) for curve CSVs. "
-                         "Default 'processed', kept separate from any legacy "
-                         "'Processed Test Data' folder from the old manual workflow.")
+    ap.add_argument("--output-subdir", default="/home/engineering/material_testing_data",
+                    help="Base folder for curve CSVs -- tensile goes into "
+                         "<output-subdir>/tensile_processed, flexural into "
+                         "<output-subdir>/flexural_processed. Defaults to an absolute path "
+                         "outside the --tensile-dir/--flexural-dir trees (mark10_incoming) on "
+                         "purpose: those folders are synced one-way from the Mark 10 laptop "
+                         "via Syncthing, and anything this script writes into them would "
+                         "otherwise sit there as an un-synced local change. Pass a relative "
+                         "name instead if you want curves written inside the scanned "
+                         "directory as before.")
     ap.add_argument("--tensile-strain-start", type=float, default=DEFAULT_TENSILE_STRAIN[0])
     ap.add_argument("--tensile-strain-end", type=float, default=DEFAULT_TENSILE_STRAIN[1])
     ap.add_argument("--flexural-strain-start", type=float, default=DEFAULT_FLEXURAL_STRAIN[0])
     ap.add_argument("--flexural-strain-end", type=float, default=DEFAULT_FLEXURAL_STRAIN[1])
-    ap.add_argument("--db-path", default="/home/engineering/material_testing/material_testing.db",
+    ap.add_argument("--db-path", default="/home/engineering/material_testing_data/material_testing.db",
                     help="Path to the SQLite database file "
-                         "(default /home/engineering/material_testing/material_testing.db)")
+                         "(default /home/engineering/material_testing_data/material_testing.db)")
+    ap.add_argument("--skip-tensile", action="store_true",
+                    help="Don't process the tensile folder this run (e.g. when reprocessing "
+                         "just flexural with a different strain window)")
+    ap.add_argument("--skip-flexural", action="store_true",
+                    help="Don't process the flexural folder this run (e.g. when reprocessing "
+                         "just tensile with a different strain window)")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                          format="%(asctime)s %(levelname)s %(message)s")
 
-    if not args.tensile_dir and not args.flexural_dir:
-        ap.error("Provide at least one of --tensile-dir / --flexural-dir")
+    if args.skip_tensile and args.skip_flexural:
+        ap.error("--skip-tensile and --skip-flexural together leave nothing to process")
 
     writer = None
     if not args.dry_run:
         writer = SpecimenWriter(args.db_path)
 
     try:
-        if args.tensile_dir:
+        if not args.skip_tensile:
             run_directory(args.tensile_dir, "tensile",
                           args.tensile_strain_start, args.tensile_strain_end,
                           writer, args.dry_run, args.reprocess, args.max_attempts,
                           keep_curve=not args.no_curve, output_subdir=args.output_subdir)
-        if args.flexural_dir:
+        if not args.skip_flexural:
             run_directory(args.flexural_dir, "flexural",
                           args.flexural_strain_start, args.flexural_strain_end,
                           writer, args.dry_run, args.reprocess, args.max_attempts,

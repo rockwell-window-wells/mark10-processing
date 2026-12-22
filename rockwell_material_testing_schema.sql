@@ -11,7 +11,7 @@
 -- default; check with `sqlite3 --version`.
 --
 -- Load with:
---   sqlite3 /home/engineering/material_testing/material_testing.db < rockwell_material_testing_schema.sql
+--   sqlite3 /home/engineering/material_testing_data/material_testing.db < rockwell_material_testing_schema.sql
 --
 -- Foreign keys are OFF by default in SQLite for every new connection -- any
 -- code that writes to this database (specimen_writer.py included) must run

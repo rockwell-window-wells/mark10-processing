@@ -9,7 +9,7 @@ Usage, once a specimen's properties have been computed:
 
     from specimen_writer import SpecimenWriter
 
-    writer = SpecimenWriter("/home/engineering/material_testing/material_testing.db")
+    writer = SpecimenWriter("/home/engineering/material_testing_data/material_testing.db")
 
     writer.ensure_part(truck_number="T115", well_number="W9", product_size="6038")
 

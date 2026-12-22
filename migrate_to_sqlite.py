@@ -6,7 +6,7 @@ Run this against your FULL workbook (not the trimmed sample). It does NOT
 require the database to exist for --dry-run; for a real load, run
 rockwell_material_testing_schema.sql against the target .db file first:
 
-    sqlite3 /home/engineering/material_testing/material_testing.db \
+    sqlite3 /home/engineering/material_testing_data/material_testing.db \
         < rockwell_material_testing_schema.sql
 
 Usage:
@@ -21,7 +21,7 @@ Usage:
     #    file first). Rows that fail validation are skipped and reported,
     #    not inserted -- the migration does not stop for them.
     python migrate_to_sqlite.py --xlsx "Material Testing Unified Results.xlsx" \
-        --db-path "/home/engineering/material_testing/material_testing.db" \
+        --db-path "/home/engineering/material_testing_data/material_testing.db" \
         --report-csv problems.csv
 
 What "validation" checks, per specimen row:
@@ -538,9 +538,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="Validate and summarize only; do not touch the SQLite file")
     ap.add_argument("--report-csv", help="Write problem rows to this CSV path")
-    ap.add_argument("--db-path", default="/home/engineering/material_testing/material_testing.db",
+    ap.add_argument("--db-path", default="/home/engineering/material_testing_data/material_testing.db",
                     help="Path to the SQLite database file "
-                         "(default /home/engineering/material_testing/material_testing.db)")
+                         "(default /home/engineering/material_testing_data/material_testing.db)")
     args = ap.parse_args()
 
     print(f"Reading {args.xlsx} ...")
